@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   LayoutDashboard, ShieldCheck, ClipboardList, AlertTriangle,
   ListChecks, HardDrive, FolderOpen, TrendingUp, Bell,
-  FileText, Settings, Users, ChevronLeft, ChevronRight, LogOut, Globe, Award, BarChart3,
+  FileText, Settings, Users, History, ChevronLeft, ChevronRight, LogOut, Globe, Award, BarChart3,
 } from "lucide-react";
 import { createClient } from "../../../utils/supabase/client";
 import styles from "../dashboard.module.css";
@@ -49,6 +49,7 @@ const NAV = [
     items: [
       { href: "/dashboard/settings", icon: Settings, label: "Settings" },
       { href: "/dashboard/users", icon: Users, label: "User Management" },
+      { href: "/dashboard/audit", icon: History, label: "Activity Log" },
     ],
   },
 ];

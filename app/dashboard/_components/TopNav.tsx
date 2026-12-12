@@ -21,6 +21,7 @@ const TITLES: Record<string, string> = {
   "/dashboard/reports": "Reports",
   "/dashboard/settings": "Settings",
   "/dashboard/users": "User Management",
+  "/dashboard/audit": "Activity Log",
 };
 
 const BAND_CLASS: Record<string, string> = {

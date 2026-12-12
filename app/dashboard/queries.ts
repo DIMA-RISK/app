@@ -2049,3 +2049,158 @@ export async function getOrgInvitations(): Promise<OrgInvitation[]> {
     acceptedAt: i.accepted_at ?? null,
   }));
 }
+
+// ─── Audit log ────────────────────────────────────────────────────────────────
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  actor: string;          // email, or "System" for scheduled/automatic changes
+  summary: string;        // plain-language one-liner
+  details: string[];      // "Field: old → new" lines for updates
+}
+
+const AUDIT_AREA: Record<string, string> = {
+  questionnaire_responses: "questionnaire answer",
+  remediation_roadmap: "task",
+  evidence_files: "evidence file",
+  org_members: "member",
+  org_invitations: "invitation",
+  organizations: "organization profile",
+  critical_control_responses: "critical control",
+  gdpr_responses: "GDPR answer",
+  gdpr_process_register: "GDPR processing record",
+  iso27001_soa: "ISO 27001 control",
+  iso27001_tracker: "ISO 27001 phase",
+  kpi_definitions: "KPI",
+  risk_register_entries: "risk register entry",
+  board_meetings: "board meeting",
+  security_incidents: "security incident",
+  vendors: "vendor",
+};
+
+const FIELD_LABEL: Record<string, string> = {
+  response: "Answer", status: "Status", assigned_to: "Owner", asset_owner_email: "Owner email",
+  due_date: "Due date", resolution_note: "Resolution note", resolution_evidence_id: "Evidence file",
+  present: "In place", role: "Role", patient_records_count: "Sensitive records",
+  data_storage_gb: "Data stored (GB)", data_sensitivity_level: "Sensitivity level", vendor_count: "Vendors",
+  max_vendor_access_level: "Vendor access level", vendor_data_share_pct: "Data shared with vendors (%)",
+  processes_eu_data: "Processes EU data", business_size: "Business size", annual_revenue: "Annual revenue",
+  employee_count: "Employees", org_name: "Organization name", risk_tolerance_threshold: "Risk tolerance",
+  gdpr_target_date: "GDPR target date", has_health_data: "Health data", has_financial_data: "Financial data",
+  has_pii_data: "Personal data", onboarding_completed: "Onboarding completed",
+};
+
+function auditValue(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  const s = typeof v === "object" ? JSON.stringify(v) : String(v);
+  return s.length > 80 ? `${s.slice(0, 77)}…` : s;
+}
+
+export async function getAuditLogData(): Promise<{ entries: AuditEntry[]; limited: boolean } | null> {
+  const ctx = await getOrgContext();
+  if (!ctx || ctx.role !== "admin") return null;
+  const db = await createClient();
+  const LIMIT = 200;
+
+  const { data: rows } = await db
+    .from("audit_log")
+    .select("id, at, actor, action, table_name, row_id, changes")
+    .eq("org_owner", ctx.userId)
+    .order("at", { ascending: false })
+    .limit(LIMIT);
+  const log = rows ?? [];
+
+  // Names for the rows an update diff doesn't carry (task titles, invitee emails).
+  const ids = (t: string) => [...new Set(log.filter((r) => r.table_name === t && r.row_id).map((r) => r.row_id as string))];
+  const [tasks, invites] = await Promise.all([
+    ids("remediation_roadmap").length
+      ? db.from("remediation_roadmap").select("id, title").in("id", ids("remediation_roadmap"))
+      : Promise.resolve({ data: [] as { id: string; title: string }[] }),
+    ids("org_invitations").length
+      ? db.from("org_invitations").select("id, invited_email").in("id", ids("org_invitations"))
+      : Promise.resolve({ data: [] as { id: string; invited_email: string }[] }),
+  ]);
+  const taskTitle = new Map((tasks.data ?? []).map((t) => [t.id as string, t.title as string]));
+  const inviteEmail = new Map((invites.data ?? []).map((i) => [i.id as string, i.invited_email as string]));
+
+  // Emails for actors and members (members of this org only, plus who acted).
+  const userIds = new Set<string>();
+  for (const r of log) {
+    if (r.actor) userIds.add(r.actor as string);
+    const ch = (r.changes ?? {}) as Record<string, unknown>;
+    if (r.table_name === "org_members" && typeof ch.user_id === "string") userIds.add(ch.user_id);
+  }
+  const admin = createAdminClient();
+  const email = new Map<string, string>();
+  await Promise.all([...userIds].slice(0, 50).map(async (id) => {
+    const { data } = await admin.auth.admin.getUserById(id);
+    if (data.user?.email) email.set(id, data.user.email);
+  }));
+
+  const entries: AuditEntry[] = log.map((r) => {
+    const ch = (r.changes ?? {}) as Record<string, unknown>;
+    const area = AUDIT_AREA[r.table_name as string] ?? String(r.table_name).replace(/_/g, " ");
+    const action = r.action as string;
+    const verb = action === "insert" ? "Added" : action === "delete" ? "Deleted" : "Updated";
+    let summary = `${verb} ${area}`;
+    let details: string[] = [];
+
+    if (action === "update") {
+      details = Object.entries(ch).map(([k, v]) => {
+        const [oldV, newV] = Array.isArray(v) ? v : [undefined, v];
+        return `${FIELD_LABEL[k] ?? k.replace(/_/g, " ")}: ${auditValue(oldV)} → ${auditValue(newV)}`;
+      });
+    }
+
+    switch (r.table_name) {
+      case "questionnaire_responses": {
+        const q = ch.question_id ?? "";
+        summary = action === "update" ? `Changed a questionnaire answer${q ? ` (question ${q})` : ""}`
+          : `${verb === "Added" ? "Answered" : "Removed answer to"} question ${q}${ch.response ? `: ${ch.response}` : ""}`;
+        break;
+      }
+      case "remediation_roadmap": {
+        const title = taskTitle.get(r.row_id as string) ?? "a task";
+        const st = Array.isArray(ch.status) ? String(ch.status[1]) : null;
+        summary = st ? `Marked “${title}” ${st.replace("_", " ")}` : `Updated task “${title}”`;
+        break;
+      }
+      case "evidence_files":
+        summary = `${action === "delete" ? "Deleted" : "Uploaded"} evidence “${auditValue(ch.original_name)}”`;
+        break;
+      case "org_members": {
+        const who = email.get(String(ch.user_id)) ?? "a member";
+        summary = action === "insert" ? `${who} joined as ${ch.role}` : action === "delete" ? `Removed ${who}` : `Changed ${who}'s role`;
+        break;
+      }
+      case "org_invitations": {
+        const to = (ch.invited_email as string | undefined) ?? inviteEmail.get(r.row_id as string) ?? "someone";
+        const st = Array.isArray(ch.status) ? String(ch.status[1]) : null;
+        summary = action === "insert" ? `Invited ${to} as ${ch.role}` : st ? `Invitation for ${to} ${st}` : `Updated invitation for ${to}`;
+        break;
+      }
+      case "critical_control_responses":
+        summary = action === "update" ? "Changed a critical control" : `Marked critical control ${ch.control_id} as ${ch.present ? "in place" : "not in place"}`;
+        break;
+      case "kpi_definitions":
+      case "vendors":
+        if (ch.name && action !== "update") summary = `${verb} ${area} “${auditValue(ch.name)}”`;
+        break;
+      case "risk_register_entries":
+        if (ch.title && action !== "update") summary = `${verb} ${area} “${auditValue(ch.title)}”`;
+        break;
+    }
+
+    return {
+      id: Number(r.id),
+      at: r.at as string,
+      actor: r.actor ? (email.get(r.actor as string) ?? "Former member") : "System",
+      summary,
+      details,
+    };
+  });
+
+  return { entries, limited: log.length === LIMIT };
+}
