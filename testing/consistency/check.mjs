@@ -83,7 +83,7 @@ const ref = (k) => {
   return REF[k];
 };
 
-const orgs = await get("organizations?select=user_id,org_uid,patient_records_count,data_storage_gb,has_health_data,has_financial_data,has_pii_data,data_sensitivity_level,vendor_count,max_vendor_access_level,vendor_data_share_pct,processes_eu_data,business_size,annual_revenue&order=created_at");
+const orgs = await get("organizations?select=user_id,org_uid,province,patient_records_count,data_storage_gb,has_health_data,has_financial_data,has_pii_data,data_sensitivity_level,vendor_count,max_vendor_access_level,vendor_data_share_pct,processes_eu_data,business_size,annual_revenue&order=created_at");
 const sessions = await get("assessment_sessions?select=id,user_id,framework_id,started_at&order=started_at.desc");
 const gdprControls = await get("critical_controls?select=id&framework_id=eq.gdpr");
 
@@ -132,7 +132,11 @@ for (const o of orgs) {
 
   // Fines: assigned framework ceiling × gap (+ GDPR when EU data), CAD; min = 40%.
   let fineMax = (s.framework_id === "hipaa" ? ref("fine_hipaa_annual_cap_usd") * ref("fx_usd_cad")
-    : s.framework_id === "pipeda" ? ref("fine_pipeda_max_cad") : 0) * gap;
+    : s.framework_id === "pipeda"
+      ? (o.province === "QC"   // Quebec Law 25 AMP: greater of C$10M or 2% of turnover
+        ? Math.max(ref("fine_pipeda_max_cad"), ref("fine_law25_amp_max_cad"), Number(o.annual_revenue ?? 0) * ref("fine_law25_turnover_pct"))
+        : ref("fine_pipeda_max_cad"))
+      : 0) * gap;
   if (o.processes_eu_data || s.framework_id === "gdpr") {
     const present = new Set(ccr.filter((r) => r.present).map((r) => r.control_id));
     const gdprGap = gdprControls.length ? gdprControls.filter((c) => !present.has(c.id)).length / gdprControls.length : 1;

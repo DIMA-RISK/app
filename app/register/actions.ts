@@ -2,12 +2,14 @@
 
 import { createAdminClient } from "../../utils/supabase/admin";
 import { scanTargetOrNull } from "../../utils/validate";
+import { CA_PROVINCE_CODES } from "../../utils/countries";
 
 interface OrgMetadata {
   org_name?: string;
   p_number?: string;
   industry?: string;
   org_country?: string;
+  org_province?: string;
   dba_name?: string;
   org_ip?: string;
 }
@@ -46,6 +48,7 @@ export async function completeOrgRegistration(userId: string): Promise<{ error?:
     p_number: meta.p_number,
     industry: meta.industry,
     org_country: meta.org_country,
+    province: meta.org_country === "CA" && CA_PROVINCE_CODES.includes(meta.org_province ?? "") ? meta.org_province : null,
     dba_name: meta.dba_name || null,
     org_ip: orgIp,
     org_uid: Date.now(),

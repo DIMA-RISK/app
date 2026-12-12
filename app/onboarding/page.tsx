@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { createClient } from "../../utils/supabase/client";
 import { saveOnboardingAnswers, queueScanJob } from "./actions";
 import styles from "./onboarding.module.css";
+import { CA_PROVINCES } from "../../utils/countries";
 
 type Answer = "yes" | "no" | "partial" | "na";
 
@@ -31,6 +32,7 @@ interface OrgProfile {
   annual_revenue: number;
   employee_count: number;
   processes_eu_data: boolean;
+  province: string;
 }
 
 const SENSITIVITY_LABELS: Record<number, string> = {
@@ -70,7 +72,9 @@ export default function OnboardingPage() {
     annual_revenue: 0,
     employee_count: 0,
     processes_eu_data: false,
+    province: "",
   });
+  const [isCanadian, setIsCanadian] = useState(false);
 
   useEffect(() => {
     async function load() {
@@ -83,6 +87,14 @@ export default function OnboardingPage() {
         .select("session_id, question_id, framework_id, question_text, domain, compliance_statement");
 
       if (error) { setError(error.message); setLoading(false); return; }
+      const { data: { user } } = await supabase.auth.getUser();
+      const { data: org } = user
+        ? await supabase.from("organizations").select("org_country, province").eq("user_id", user.id).maybeSingle()
+        : { data: null };
+      if (org?.org_country === "CA") {
+        setIsCanadian(true);
+        setOrgProfile((prev) => ({ ...prev, province: (org.province as string | null) ?? "" }));
+      }
       setQuestions(data ?? []);
       setLoading(false);
     }
@@ -178,7 +190,7 @@ export default function OnboardingPage() {
               </p>
             </div>
           </div>
-          <OrgProfileForm profile={orgProfile} onChange={updateOrg} />
+          <OrgProfileForm profile={orgProfile} onChange={updateOrg} isCanadian={isCanadian} />
           {error && <p className={styles.errorMsg}>{error}</p>}
           <div className={styles.navRow}>
             <button className={styles.ghostBtn} onClick={handleSkip} disabled={saving}>
@@ -292,7 +304,7 @@ export default function OnboardingPage() {
         )}
 
         {isOrgProfileStep && (
-          <OrgProfileForm profile={orgProfile} onChange={updateOrg} />
+          <OrgProfileForm profile={orgProfile} onChange={updateOrg} isCanadian={isCanadian} />
         )}
 
         {error && <p className={styles.errorMsg}>{error}</p>}
@@ -333,9 +345,11 @@ export default function OnboardingPage() {
 function OrgProfileForm({
   profile,
   onChange,
+  isCanadian,
 }: {
   profile: OrgProfile;
   onChange: <K extends keyof OrgProfile>(key: K, value: OrgProfile[K]) => void;
+  isCanadian: boolean;
 }) {
   return (
     <div className={styles.orgForm}>
@@ -466,7 +480,7 @@ function OrgProfileForm({
             />
           </div>
           <div className={styles.orgField}>
-            <label className={styles.orgLabel}>Annual revenue (USD)</label>
+            <label className={styles.orgLabel}>Annual revenue (CAD)</label>
             <input
               type="number" min={0} step={1000} className={styles.orgInput}
               placeholder="e.g. 5000000"
@@ -484,9 +498,23 @@ function OrgProfileForm({
               We process personal data of EU residents (subject to GDPR)
             </label>
             <p className={styles.orgFormHint} style={{ marginTop: "0.25rem" }}>
-              Only enable if GDPR applies to you — it adds EU regulatory-fine exposure (up to $2M) to your risk model.
+              Only enable if GDPR applies to you — it adds EU regulatory-fine exposure (up to €20M or 4% of revenue,
+              scaled by your GDPR gaps) to your risk model.
             </p>
           </div>
+          {isCanadian && (
+            <div className={styles.orgField} style={{ gridColumn: "1 / -1" }}>
+              <label className={styles.orgLabel}>Province or territory</label>
+              <select className={styles.orgInput} value={profile.province}
+                onChange={(e) => onChange("province", e.target.value)}>
+                <option value="">Select…</option>
+                {CA_PROVINCES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+              </select>
+              <p className={styles.orgFormHint} style={{ marginTop: "0.25rem" }}>
+                Quebec organizations are also subject to Law 25 (penalties up to C$10M or 2% of revenue).
+              </p>
+            </div>
+          )}
         </div>
       </div>
     </div>

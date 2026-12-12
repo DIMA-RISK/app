@@ -1,5 +1,6 @@
 "use server";
 
+import { CA_PROVINCE_CODES } from "../../utils/countries";
 import { resolveOrgWriter } from "../../utils/orgContext";
 import { createAdminClient } from "../../utils/supabase/admin";
 import { createServerClient } from "@supabase/ssr";
@@ -27,6 +28,7 @@ interface OrgProfile {
   annual_revenue: number;
   employee_count: number;
   processes_eu_data: boolean;
+  province?: string;          // "" / absent = leave unchanged
 }
 
 export async function saveOnboardingAnswers(entries: AnswerEntry[], orgProfile: OrgProfile) {
@@ -69,6 +71,9 @@ export async function saveOnboardingAnswers(entries: AnswerEntry[], orgProfile: 
       annual_revenue: num(p.annual_revenue, "Annual revenue", { min: 0, max: 1e13 }),
       employee_count: num(p.employee_count, "Employees", { min: 0, max: 10000000, int: true }),
       processes_eu_data: bool(p.processes_eu_data, "EU data"),
+      ...(typeof p.province === "string" && p.province !== ""
+        ? { province: oneOf(p.province, "Province", CA_PROVINCE_CODES as readonly string[]) }
+        : {}),
     };
     if (!Array.isArray(entries) || entries.length > 2000) throw new Error("Too many answers");
     answers = entries.map((e, i) => ({

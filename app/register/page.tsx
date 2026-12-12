@@ -2,7 +2,7 @@
 
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { COUNTRY_LIST, type CountryOption } from "../../utils/countries";
+import { COUNTRY_LIST, CA_PROVINCES, type CountryOption } from "../../utils/countries";
 import { createClient } from "../../utils/supabase/client";
 import { scanTargetOrNull, ValidationError } from "../../utils/validate";
 import { completeOrgRegistration, redeemBetaCode, releaseBetaCode } from "./actions";
@@ -19,6 +19,7 @@ function RegisterForm() {
   const searchParams = useSearchParams();
   const [countrySearch, setCountrySearch] = useState("");
   const [selectedCountry, setSelectedCountry] = useState<CountryOption | null>(null);
+  const [province, setProvince] = useState("");
   const [isCountryOpen, setIsCountryOpen] = useState(false);
   const countryFieldRef = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -51,6 +52,10 @@ function RegisterForm() {
     event.preventDefault();
     setError(null);
 
+    if (selectedCountry?.value === "CA" && !province) {
+      setError("Please select your province or territory.");
+      return;
+    }
     if (!selectedCountry) {
       setError("Please select a country.");
       return;
@@ -105,6 +110,7 @@ function RegisterForm() {
           p_number: data.get("organizationPhone") as string,
           industry: data.get("industry") as string,
           org_country: selectedCountry.value,
+          org_province: selectedCountry.value === "CA" ? province : "",
           dba_name: data.get("adminName") as string,
           org_ip: orgIp ?? "",
         },
@@ -246,6 +252,18 @@ function RegisterForm() {
                   )}
                 </div>
               </div>
+
+              {selectedCountry?.value === "CA" && (
+                <div className={`${styles.field} ${styles.fullWidth}`}>
+                  <label className={styles.label} htmlFor="province">Province or territory</label>
+                  <select id="province" className={styles.input} value={province} required
+                    onChange={(e) => setProvince(e.target.value)}>
+                    <option value="">Select…</option>
+                    {CA_PROVINCES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+                  </select>
+                  <p className={styles.fieldHint}>Quebec organizations are also subject to Law 25, which carries much higher fines.</p>
+                </div>
+              )}
             </div>
           </div>
 

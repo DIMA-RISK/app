@@ -71,13 +71,17 @@ async function getBreachBasis(db: Db, ownerId: string): Promise<BreachBasis> {
 }
 
 // Statutory fine ceilings in CAD (from ref_constants), for the risk-register suggestion.
-async function getFineCeilingsCad(db: Db): Promise<Record<string, number>> {
+async function getFineCeilingsCad(db: Db, org?: { province?: string | null; annual_revenue?: number | null } | null): Promise<Record<string, number>> {
   const { data } = await db.from("ref_constants").select("key, value");
   const v = new Map((data ?? []).map((r) => [r.key as string, Number(r.value)]));
   const usd = v.get("fx_usd_cad") ?? 0, eur = v.get("fx_eur_cad") ?? 0;
   return {
     HIPAA: Math.round((v.get("fine_hipaa_annual_cap_usd") ?? 0) * usd),
-    PIPEDA: Math.round(v.get("fine_pipeda_max_cad") ?? 0),
+    // Quebec: Law 25 penalties (greater of C$10M or 2% of turnover), as in calculate_financial_impact.
+    PIPEDA: Math.round(org?.province === "QC"
+      ? Math.max(v.get("fine_pipeda_max_cad") ?? 0, v.get("fine_law25_amp_max_cad") ?? 0,
+          Number(org.annual_revenue ?? 0) * (v.get("fine_law25_turnover_pct") ?? 0))
+      : (v.get("fine_pipeda_max_cad") ?? 0)),
     GDPR: Math.round((v.get("fine_gdpr_max_eur") ?? 0) * eur),
   };
 }
@@ -357,6 +361,9 @@ export interface SettingsData {
   phone: string;
   industry: string;
   country: string;
+  countryCode: string | null;
+  province: string | null;
+  canEdit: boolean;
   dbaName: string | null;
   orgIp: string | null;
   patientRecords: number;
@@ -373,7 +380,7 @@ export async function getSettingsData(): Promise<SettingsData | null> {
   const { userId } = ctx;
   const db = await createClient();
   const [{ data: org }, { data: session }] = await Promise.all([
-    db.from("organizations").select("org_name, email, p_number, industry, org_country, dba_name, org_ip, patient_records_count, vendor_count").eq("user_id", userId).single(),
+    db.from("organizations").select("org_name, email, p_number, industry, org_country, province, dba_name, org_ip, patient_records_count, vendor_count").eq("user_id", userId).single(),
     db.from("assessment_sessions").select("framework_id").eq("user_id", userId).order("started_at", { ascending: false }).limit(1).maybeSingle(),
   ]);
   if (!org) return null;
@@ -390,7 +397,10 @@ export async function getSettingsData(): Promise<SettingsData | null> {
     email: org.email ?? "",
     phone: org.p_number ?? "",
     industry: org.industry ?? "Healthcare",
-    country: org.org_country ?? "Canada",
+    country: org.org_country === "CA" ? "Canada" : org.org_country === "US" ? "United States" : (org.org_country ?? "Canada"),
+    countryCode: org.org_country ?? null,
+    province: (org as { province?: string | null }).province ?? null,
+    canEdit: ctx.role === "admin",
     dbaName: org.dba_name ?? null,
     orgIp: org.org_ip ?? null,
     patientRecords: org.patient_records_count ?? 0,
@@ -1174,12 +1184,12 @@ export async function getRiskRegisterData(): Promise<RiskRegisterData | null> {
   const { userId } = ctx;
   const db = await createClient();
 
-  const [{ data: rows }, { data: orgRow }, breach, fineCeilings] = await Promise.all([
+  const [{ data: rows }, { data: orgRow }, breach] = await Promise.all([
     db.from("risk_register_entries").select("*").eq("user_id", userId).order("created_at", { ascending: false }),
     db.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
     getBreachBasis(db, userId),
-    getFineCeilingsCad(db),
   ]);
+  const fineCeilings = await getFineCeilingsCad(db, orgRow as { province?: string | null; annual_revenue?: number | null } | null);
   const toleranceThreshold = Number((orgRow as { risk_tolerance_threshold?: number } | null)?.risk_tolerance_threshold ?? DEFAULT_RISK_APPETITE_THRESHOLD);
 
   const entries: RiskRegisterEntry[] = (rows ?? []).map((r) => {

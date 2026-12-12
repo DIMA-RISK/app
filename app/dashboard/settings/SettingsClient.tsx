@@ -1,8 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import { Save } from "lucide-react";
 import type { SettingsData } from "../queries";
+import { CA_PROVINCES } from "../../../utils/countries";
+import { saveProvince } from "./actions";
 import styles from "../dashboard.module.css";
 
 function Toggle({ on, onToggle, disabled }: { on: boolean; onToggle: () => void; disabled?: boolean }) {
@@ -82,6 +85,8 @@ export default function SettingsClient({ data }: { data: SettingsData }) {
             </div>
           </div>
 
+          {data.countryCode === "CA" && <ProvinceCard data={data} />}
+
           {/* Org profile summary */}
           <div className={styles.card}>
             <h2 className={`${styles.cardTitleLg} ${styles.mb1}`}>Risk Profile Inputs</h2>
@@ -145,5 +150,49 @@ export default function SettingsClient({ data }: { data: SettingsData }) {
         </div>
       </div>
     </>
+  );
+}
+
+// Province is saved on its own (it changes the fine model): Quebec adds Law 25 penalties.
+function ProvinceCard({ data }: { data: SettingsData }) {
+  const router = useRouter();
+  const [value, setValue] = useState(data.province ?? "");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [pending, startTransition] = useTransition();
+  const dirty = value !== (data.province ?? "");
+
+  function save() {
+    setMsg(null);
+    startTransition(async () => {
+      const res = await saveProvince(value);
+      if (res.error) { setMsg({ ok: false, text: res.error }); return; }
+      setMsg({ ok: true, text: "Saved — your risk score and financial impact were recalculated." });
+      router.refresh();
+    });
+  }
+
+  return (
+    <div className={styles.card}>
+      <h2 className={`${styles.cardTitleLg} ${styles.mb1}`}>Province</h2>
+      {!data.province && (
+        <p className={styles.textXs} style={{ color: "#f59e0b", margin: "0 0 0.75rem" }}>
+          Not set yet. Quebec organizations are also subject to Law 25 (penalties up to C$10M or 2% of revenue), so set this
+          for an accurate fine estimate.
+        </p>
+      )}
+      <div style={{ display: "flex", gap: "0.75rem", alignItems: "center", flexWrap: "wrap" }}>
+        <select className={styles.fieldSelect} value={value} disabled={!data.canEdit || pending}
+          onChange={(e) => setValue(e.target.value)} style={{ maxWidth: 280 }}>
+          <option value="">Select…</option>
+          {CA_PROVINCES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+        </select>
+        {data.canEdit && (
+          <button className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`} onClick={save} disabled={!dirty || !value || pending}>
+            <Save size={14} /> {pending ? "Saving…" : "Save province"}
+          </button>
+        )}
+      </div>
+      {msg && <p className={styles.textXs} style={{ color: msg.ok ? "#22c55e" : "#ef4444", marginTop: "0.5rem" }}>{msg.text}</p>}
+    </div>
   );
 }
