@@ -165,8 +165,12 @@ export async function updateTaskStatus(
         .eq("question_id", task.question_id);
 
       await admin.rpc("calculate_risk_score", { p_session_id: task.session_id });
-      await admin.rpc("calculate_financial_impact", { p_session_id: task.session_id });
     }
+  }
+
+  // Open tasks drive the ROI investment, so any status change re-runs the figures.
+  if (task.session_id) {
+    await admin.rpc("calculate_financial_impact", { p_session_id: task.session_id });
   }
 
   return {};

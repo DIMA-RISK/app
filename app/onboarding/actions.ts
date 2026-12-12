@@ -356,7 +356,10 @@ async function regenerateRoadmap(
     .select("question_id, response")
     .eq("session_id", sessionId);
 
-  if (!allResponses || allResponses.length === 0) return;
+  if (!allResponses || allResponses.length === 0) {
+    await admin.rpc("calculate_financial_impact", { p_session_id: sessionId });
+    return;
+  }
 
   const failing = allResponses.filter((r) => r.response === "no" || r.response === "partial");
   const passingIds = allResponses.filter((r) => r.response === "yes").map((r) => r.question_id);
@@ -417,6 +420,10 @@ async function regenerateRoadmap(
       .in("question_id", passingIds)
       .neq("status", "resolved");
   }
+
+  // ROI depends on the open tasks (their effort = the investment), so recompute
+  // the financial figures now that the task list is final.
+  await admin.rpc("calculate_financial_impact", { p_session_id: sessionId });
 }
 
 // Shape of a single EWNAF scan finding inside fact_software_results.results.findings[].

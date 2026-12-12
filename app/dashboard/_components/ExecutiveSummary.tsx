@@ -78,31 +78,24 @@ function fmtCurrency(n: number, currency: string) {
 // never hide negative ROI — classify it by ratio and recommend an action.
 
 const INVESTMENT_LABELS: Record<string, string> = {
-  technology_infrastructure: "Technology & Infrastructure",
-  professional_services: "Professional Services",
-  security_training: "Security Training",
-  maintenance_operations: "Maintenance & Operations",
+  remediation_tasks: "Closing your open tasks",
+  upkeep_3yr: "Upkeep (3 years)",
+};
+
+const INVESTMENT_NOTES: Record<string, string> = {
+  remediation_tasks: "Planning estimate per task by effort, scaled to your business size",
+  upkeep_3yr: "15% of the one-off cost per year",
 };
 
 const BENEFIT_LABELS: Record<string, string> = {
-  breach_cost_avoidance: "Breach Cost Avoidance",
-  regulatory_fine_avoidance: "Regulatory Fine Avoidance",
-  business_continuity: "Business Continuity",
-  reputation_protection: "Reputation Protection",
-  operational_efficiency: "Operational Efficiency",
-  cyber_insurance_discount: "Cyber Insurance Discount",
-  compliance_cost_avoidance: "Compliance Cost Avoidance",
+  breach_loss_avoided: "Expected breach losses avoided",
+  fine_exposure_avoided: "Expected fines avoided",
 };
 
 // How each benefit figure is derived — shown under the label so numbers aren't bare.
 const BENEFIT_NOTES: Record<string, string> = {
-  breach_cost_avoidance: "75% of estimated breach cost",
-  regulatory_fine_avoidance: "85% of worst-case regulatory fines",
-  business_continuity: "1.5% of annual revenue × 3 yrs",
-  reputation_protection: "1% of annual revenue × 3 yrs",
-  operational_efficiency: "0.5% of annual revenue × 3 yrs",
-  cyber_insurance_discount: "up to $75K, scaled by business size",
-  compliance_cost_avoidance: "$75K–$150K band, scaled by your risk score",
+  breach_loss_avoided: "Drop in yearly expected breach loss once open gaps are closed × 3 yrs",
+  fine_exposure_avoided: "Yearly expected regulatory fines removed by closing gaps × 3 yrs",
 };
 
 function fmtDate(iso: string) {
@@ -563,6 +556,12 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
             </div>
           </div>
 
+          <p className={styles.textXs} style={{ color: "rgba(221,215,234,0.4)", margin: "0 0 1rem", lineHeight: 1.6 }}>
+            Estimate, not a promise. Investment = your open tasks priced by effort and business size. Benefit = the drop in
+            yearly expected loss (breach cost × exposure × breach likelihood, plus expected fines) once those gaps are closed,
+            over 3 years. Assumptions are DIMA planning figures and IBM 2025 breach costs.
+          </p>
+
           {/* Sensitivity analysis — when the ratio is weak (<3:1), tell the CFO
               what would need to change to make the case (CEO ROI-transparency spec). */}
           {roiRec.ratio < 3 && (
@@ -585,7 +584,12 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
               <p className={styles.sectionLabel}>Investment Breakdown</p>
               {Object.entries(data.roi.investmentBreakdown).map(([key, val]) => (
                 <div key={key} className={`${styles.flex} ${styles.justifyBetween} ${styles.itemsCenter}`} style={{ padding: "0.35rem 0", borderBottom: "1px solid rgba(117,76,190,0.07)" }}>
-                  <span className={styles.textSm} style={{ color: "rgba(221,215,234,0.6)" }}>{INVESTMENT_LABELS[key] ?? key}</span>
+                  <span style={{ minWidth: 0 }}>
+                    <span className={styles.textSm} style={{ color: "rgba(221,215,234,0.6)", display: "block" }}>{INVESTMENT_LABELS[key] ?? key}</span>
+                    {INVESTMENT_NOTES[key] && (
+                      <span className={styles.textXs} style={{ color: "rgba(221,215,234,0.35)" }}>{INVESTMENT_NOTES[key]}</span>
+                    )}
+                  </span>
                   <span className={styles.textSm} style={{ color: "#ddd7ea", fontWeight: 600 }}>{fmtCurrency(Number(val), data.currency)}</span>
                 </div>
               ))}
@@ -609,7 +613,7 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
       ) : data.hasSession ? (
         <div className={`${styles.card} ${styles.mb15}`} style={{ textAlign: "center", padding: "1.5rem" }}>
           <p className={styles.emptyText}>
-            Add your business size, annual revenue, and employee count during onboarding to see your security investment ROI here.
+            No open remediation tasks, so there&rsquo;s no investment case to show. ROI appears here when your Action Plan has work left to do.
           </p>
         </div>
       ) : null}
