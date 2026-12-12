@@ -437,6 +437,21 @@ interface ScanFinding {
   confidence?: number;
 }
 
+// The scanner's finding ids embed a nanosecond timestamp
+// (`<host>-<source>-<ns>[-n]`), so the same issue gets a new id on every scan.
+// The task key is built from what identifies the ISSUE instead: scanner source +
+// the host-specific title. Same issue on the same host → same task, every scan.
+function stableFindingKey(f: ScanFinding): string {
+  // Check type = the id segment after the host ("baseline", "exposure", …).
+  const id = String(f.id);
+  const rest = f.host_key && id.startsWith(`${f.host_key}-`) ? id.slice(f.host_key.length + 1) : id.split("-").slice(1).join("-");
+  const check = (rest.split("-")[0] || "scan").toLowerCase();
+  return `scan:${check}:${humanizeFindingTitle(f)}`;
+}
+
+const AUTO_CLOSE_NOTE = "No longer detected by the network scan";
+const SEV_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+
 // EWNAF finding severity → roadmap priority/effort. `info` is the scanner's
 // lowest band; it maps to low priority so it still surfaces as a task.
 const SCAN_PRIORITY: Record<string, string> = { critical: "critical", high: "high", medium: "medium", low: "low", info: "low" };
@@ -474,29 +489,60 @@ async function regenerateScanTasks(
     .maybeSingle();
 
   const findings = (scan?.results as { findings?: ScanFinding[] } | null)?.findings;
-  if (!Array.isArray(findings) || findings.length === 0) return;
+  if (!Array.isArray(findings)) return;
 
-  const rows = findings
-    .filter((f) => f && f.id)
-    .map((f) => {
-      const sev = (f.severity ?? "low").toLowerCase();
-      const conf = typeof f.confidence === "number" ? ` · confidence ${Math.round(f.confidence * 100)}%` : "";
-      return {
-        session_id: sessionId,
-        user_id: userId,
-        finding_id: f.id,
-        title: humanizeFindingTitle(f),
-        description: `${f.description ?? "Detected by network scan."}${f.host_key ? ` (host ${f.host_key}${conf})` : conf ? ` (${conf.replace(" · ", "")})` : ""}`,
-        category: "technical",
-        priority: SCAN_PRIORITY[sev] ?? "low",
-        effort: SCAN_EFFORT[sev] ?? "medium",
-        source: "scan",
-      };
-    });
+  // One row per stable key (a scan can report the same issue twice); keep the
+  // most severe copy.
+  const byKey = new Map<string, ScanFinding>();
+  for (const f of findings) {
+    if (!f || !f.id) continue;
+    const key = stableFindingKey(f);
+    const prev = byKey.get(key);
+    const rank = (x?: ScanFinding) => SEV_RANK[(x?.severity ?? "low").toLowerCase()] ?? 9;
+    if (!prev || rank(f) < rank(prev)) byKey.set(key, f);
+  }
+
+  const rows = [...byKey.entries()].map(([key, f]) => {
+    const sev = (f.severity ?? "low").toLowerCase();
+    const conf = typeof f.confidence === "number" ? ` · confidence ${Math.round(f.confidence * 100)}%` : "";
+    return {
+      session_id: sessionId,
+      user_id: userId,
+      finding_id: key,
+      title: humanizeFindingTitle(f),
+      description: `${f.description ?? "Detected by network scan."}${f.host_key ? ` (host ${f.host_key}${conf})` : conf ? ` (${conf.replace(" · ", "")})` : ""}`,
+      category: "technical",
+      priority: SCAN_PRIORITY[sev] ?? "low",
+      effort: SCAN_EFFORT[sev] ?? "medium",
+      source: "scan",
+    };
+  });
 
   if (rows.length > 0) {
     // status omitted → defaults 'open' on insert, untouched on conflict so
     // in-progress/resolved work survives a rescan.
     await admin.from("remediation_roadmap").upsert(rows, { onConflict: "session_id,finding_id" });
+  }
+
+  const currentKeys = new Set(rows.map((r) => r.finding_id));
+  const { data: existing } = await admin
+    .from("remediation_roadmap")
+    .select("id, finding_id, status, resolution_note")
+    .eq("session_id", sessionId)
+    .eq("source", "scan");
+
+  for (const t of existing ?? []) {
+    const stillSeen = currentKeys.has(t.finding_id as string);
+    const autoClosed = t.status === "resolved" && String(t.resolution_note ?? "").startsWith(AUTO_CLOSE_NOTE);
+    if (!stillSeen && t.status !== "resolved") {
+      // The latest scan no longer sees it → close it, saying why.
+      await admin.from("remediation_roadmap").update({
+        status: "resolved",
+        resolution_note: `${AUTO_CLOSE_NOTE} (scan of ${new Date().toISOString().slice(0, 10)}).`,
+      }).eq("id", t.id);
+    } else if (stillSeen && autoClosed) {
+      // It came back after we closed it automatically → reopen.
+      await admin.from("remediation_roadmap").update({ status: "open" }).eq("id", t.id);
+    }
   }
 }
