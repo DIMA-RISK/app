@@ -1,5 +1,6 @@
 "use server";
 
+import { scanTargetOrNull } from "../../utils/validate";
 import { createClient } from "../../utils/supabase/server";
 import { createAdminClient } from "../../utils/supabase/admin";
 import { getOrgContext, getMemberships as listMemberships } from "../../utils/orgContext";
@@ -2218,4 +2219,33 @@ export async function getAuditLogData(): Promise<{ entries: AuditEntry[]; limite
   });
 
   return { entries, limited: log.length === LIMIT };
+}
+
+// ─── Scan authorization ───────────────────────────────────────────────────────
+
+export interface ScanAuthInfo {
+  target: string | null;       // the org's scannable public IP, if any
+  signedBy: string | null;     // "Name, Title" of the active authorization
+  signedAt: string | null;
+  canAuthorize: boolean;       // owners/admins
+}
+
+export async function getScanAuthInfo(): Promise<ScanAuthInfo | null> {
+  const ctx = await getOrgContext();
+  if (!ctx) return null;
+  const db = await createClient();
+  const { data: org } = await db.from("organizations").select("org_ip").eq("user_id", ctx.userId).maybeSingle();
+  let target: string | null = null;
+  try { target = scanTargetOrNull(org?.org_ip); } catch { target = null; }
+  if (!target) return { target: null, signedBy: null, signedAt: null, canAuthorize: ctx.role === "admin" };
+  const { data: auth } = await db.from("scan_authorizations")
+    .select("signer_name, signer_title, created_at")
+    .eq("org_owner", ctx.userId).eq("target", target).is("revoked_at", null)
+    .order("created_at", { ascending: false }).limit(1).maybeSingle();
+  return {
+    target,
+    signedBy: auth ? [auth.signer_name, auth.signer_title].filter(Boolean).join(", ") : null,
+    signedAt: auth?.created_at ?? null,
+    canAuthorize: ctx.role === "admin",
+  };
 }

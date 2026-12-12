@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
-import { getAssetsData, type AssetsData, type ScanFindingRow, type DataAssetProcess } from "../queries";
+import { getAssetsData, getScanAuthInfo, getSettingsData, type AssetsData, type ScanAuthInfo, type ScanFindingRow, type DataAssetProcess } from "../queries";
+import ScanAuthorizationForm from "./ScanAuthorization";
 import { queueScanJob } from "../../onboarding/actions";
 import { SeverityBadge } from "../_components/SeverityBadge";
 import styles from "../dashboard.module.css";
@@ -145,13 +146,51 @@ function gradeColor(g: string | null) {
   return "#ef4444";
 }
 
-export default async function AssetsPage() {
-  const data = await getAssetsData();
+// Request-scan button, or the authorization form when no signed authorization exists.
+function ScanButton({ auth, orgName, label, ghost }: { auth: ScanAuthInfo | null; orgName: string; label: string; ghost?: boolean }) {
+  if (!auth?.target) return null;
+  if (!auth.signedBy) return <ScanAuthorizationForm target={auth.target} orgName={orgName} canAuthorize={auth.canAuthorize} />;
+  if (!auth.canAuthorize) return null;
+  return (
+    <form action={async () => {
+      "use server";
+      const res = await queueScanJob();
+      if (res.error) redirect(`/dashboard/assets?scanError=${encodeURIComponent(res.error === "needs_authorization" ? "This IP needs a signed scan authorization." : res.error)}`);
+      redirect("/scanning");
+    }}>
+      {ghost ? (
+        <button type="submit" className={`${styles.btn} ${styles.btnGhost} ${styles.btnSm}`}>{label}</button>
+      ) : (
+        <button type="submit" style={{ background: "rgba(117,76,190,0.15)", border: "1px solid rgba(117,76,190,0.35)", borderRadius: 8, padding: "0.5rem 1.25rem", fontSize: "0.82rem", color: "#c4a8f0", cursor: "pointer", fontWeight: 600 }}>
+          {label}
+        </button>
+      )}
+      <div className={styles.textXs} style={{ color: "rgba(221,215,234,0.4)", marginTop: "0.35rem" }}>
+        Authorized by {auth.signedBy}{auth.signedAt ? ` on ${new Date(auth.signedAt).toLocaleDateString("en-CA")}` : ""}
+      </div>
+    </form>
+  );
+}
+
+function ScanError({ message }: { message?: string }) {
+  if (!message) return null;
+  return (
+    <div className={styles.card} style={{ borderColor: "rgba(239,68,68,0.35)", color: "#fca5a5", marginBottom: "1rem", padding: "0.75rem 1rem" }}>
+      Scan not started: {message.slice(0, 200)}
+    </div>
+  );
+}
+
+export default async function AssetsPage({ searchParams }: { searchParams: Promise<{ scanError?: string }> }) {
+  const [data, auth, settings, sp] = await Promise.all([getAssetsData(), getScanAuthInfo(), getSettingsData(), searchParams]);
+  const orgName = settings?.orgName ?? "";
 
   if (!data || data.noScope) {
     return (
       <>
-        <div className={styles.pageHeader}>
+        <ScanError message={sp?.scanError} />
+        <ScanError message={sp?.scanError} />
+      <div className={styles.pageHeader}>
           <div className={styles.pageTitleGroup}>
             <h1 className={styles.pageTitle}>Assets &amp; Network Scan</h1>
             <p className={styles.pageSubtitle}>EWNAF continuous attack-surface intelligence</p>
@@ -173,15 +212,7 @@ export default async function AssetsPage() {
               <div style={{ display: "inline-flex", gap: "0.5rem", alignItems: "center", background: "rgba(117,76,190,0.08)", border: "1px solid rgba(117,76,190,0.2)", borderRadius: 8, padding: "0.5rem 1rem", fontSize: "0.8rem", color: "rgba(221,215,234,0.6)", fontFamily: "monospace" }}>
                 Registered IP: {data.orgIp}
               </div>
-              <form action={async () => {
-                "use server";
-                await queueScanJob();
-                redirect("/scanning");
-              }}>
-                <button type="submit" style={{ background: "rgba(117,76,190,0.15)", border: "1px solid rgba(117,76,190,0.35)", borderRadius: 8, padding: "0.5rem 1.25rem", fontSize: "0.82rem", color: "#c4a8f0", cursor: "pointer", fontWeight: 600 }}>
-                  Request Network Scan
-                </button>
-              </form>
+              <ScanButton auth={auth} orgName={orgName} label="Request Network Scan" />
             </div>
           )}
         </div>
@@ -227,15 +258,7 @@ export default async function AssetsPage() {
         </div>
         {data.orgIp && (
           <div className={styles.pageActions}>
-            <form action={async () => {
-              "use server";
-              await queueScanJob();
-              redirect("/scanning");
-            }}>
-              <button type="submit" className={`${styles.btn} ${styles.btnGhost} ${styles.btnSm}`}>
-                Re-scan Network
-              </button>
-            </form>
+            <ScanButton auth={auth} orgName={orgName} label="Re-scan Network" ghost />
           </div>
         )}
       </div>
@@ -274,15 +297,7 @@ export default async function AssetsPage() {
             This typically means the IP is behind NAT, a firewall, or a residential gateway. If you believe this is incorrect, request a new scan after confirming your network configuration.
           </p>
           {data.orgIp && (
-            <form action={async () => {
-              "use server";
-              await queueScanJob();
-              redirect("/scanning");
-            }}>
-              <button type="submit" style={{ background: "rgba(117,76,190,0.15)", border: "1px solid rgba(117,76,190,0.35)", borderRadius: 8, padding: "0.5rem 1.25rem", fontSize: "0.82rem", color: "#c4a8f0", cursor: "pointer", fontWeight: 600 }}>
-                Request New Scan
-              </button>
-            </form>
+            <ScanButton auth={auth} orgName={orgName} label="Request New Scan" />
           )}
         </div>
       )}

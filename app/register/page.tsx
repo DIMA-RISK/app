@@ -6,6 +6,7 @@ import { COUNTRY_LIST, CA_PROVINCES, type CountryOption } from "../../utils/coun
 import { createClient } from "../../utils/supabase/client";
 import { scanTargetOrNull, ValidationError } from "../../utils/validate";
 import { completeOrgRegistration, redeemBetaCode, releaseBetaCode } from "./actions";
+import { scanAuthorizationStatement } from "../../utils/scanAuth";
 import styles from "./register.module.css";
 
 function codeToFlagEmoji(countryCode: string): string {
@@ -20,6 +21,7 @@ function RegisterForm() {
   const [countrySearch, setCountrySearch] = useState("");
   const [selectedCountry, setSelectedCountry] = useState<CountryOption | null>(null);
   const [province, setProvince] = useState("");
+  const [ipValue, setIpValue] = useState("");
   const [isCountryOpen, setIsCountryOpen] = useState(false);
   const countryFieldRef = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -82,6 +84,13 @@ function RegisterForm() {
       setError(e instanceof ValidationError ? e.message : "Invalid network IP address.");
       return;
     }
+    // Scanning an IP needs a signed authorization from someone at the organization.
+    const scanAuthName = String(data.get("scanAuthName") ?? "").trim();
+    const scanAuthTitle = String(data.get("scanAuthTitle") ?? "").trim();
+    if (orgIp && (data.get("scanAuthAgree") !== "yes" || scanAuthName.length < 3)) {
+      setError("To scan your network IP, tick the authorization box and type your full name — or leave the IP empty.");
+      return;
+    }
 
     setLoading(true);
 
@@ -113,6 +122,8 @@ function RegisterForm() {
           org_province: selectedCountry.value === "CA" ? province : "",
           dba_name: data.get("adminName") as string,
           org_ip: orgIp ?? "",
+          scan_auth_name: orgIp ? scanAuthName.slice(0, 120) : "",
+          scan_auth_title: orgIp ? scanAuthTitle.slice(0, 120) : "",
         },
       },
     });
@@ -216,10 +227,24 @@ function RegisterForm() {
                   Network IP Address <span className={styles.optional}>(for security scan)</span>
                 </label>
                 <input id="orgIp" name="orgIp" type="text"
-                  className={styles.input} placeholder="e.g. 203.0.113.42" />
+                  className={styles.input} placeholder="e.g. 203.0.113.42"
+                  value={ipValue} onChange={(e) => setIpValue(e.target.value)} />
                 <p className={styles.fieldHint}>
                   The public IP of your main office network. DIMA will scan it during onboarding to assess your technical controls.
                 </p>
+                {ipValue.trim() !== "" && (
+                  <div style={{ marginTop: "0.75rem", display: "grid", gap: "0.5rem" }}>
+                    <p className={styles.fieldHint} style={{ margin: 0 }}>
+                      {scanAuthorizationStatement("your organization", ipValue.trim())}
+                    </p>
+                    <label className={styles.fieldHint} style={{ display: "flex", gap: "0.5rem", alignItems: "flex-start", margin: 0 }}>
+                      <input type="checkbox" name="scanAuthAgree" value="yes" />
+                      <span>I agree — I am authorized to have this IP scanned.</span>
+                    </label>
+                    <input name="scanAuthName" type="text" className={styles.input} placeholder="Your full name (signature)" />
+                    <input name="scanAuthTitle" type="text" className={styles.input} placeholder="Your title (e.g. IT Manager)" />
+                  </div>
+                )}
               </div>
 
               <div className={`${styles.field} ${styles.fullWidth}`}>

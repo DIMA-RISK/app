@@ -3,6 +3,7 @@
 import { createAdminClient } from "../../utils/supabase/admin";
 import { scanTargetOrNull } from "../../utils/validate";
 import { CA_PROVINCE_CODES } from "../../utils/countries";
+import { scanAuthorizationStatement } from "../../utils/scanAuth";
 
 interface OrgMetadata {
   org_name?: string;
@@ -12,6 +13,8 @@ interface OrgMetadata {
   org_province?: string;
   dba_name?: string;
   org_ip?: string;
+  scan_auth_name?: string;
+  scan_auth_title?: string;
 }
 
 // Called once we have a confirmed, authenticated user — whether they arrived
@@ -55,6 +58,20 @@ export async function completeOrgRegistration(userId: string): Promise<{ error?:
   });
 
   if (insertError) return { error: insertError.message };
+
+  // The scan authorization signed on the registration form (required there when an IP is given).
+  const signer = (meta.scan_auth_name ?? "").trim();
+  if (orgIp && signer.length >= 3) {
+    await admin.from("scan_authorizations").insert({
+      org_owner: userId,
+      target: orgIp,
+      signer_id: userId,
+      signer_name: signer.slice(0, 120),
+      signer_title: (meta.scan_auth_title ?? "").trim().slice(0, 120) || null,
+      signer_email: userResult.user.email ?? null,
+      statement: scanAuthorizationStatement(meta.org_name, orgIp),
+    });
+  }
 
   // Assign the correct compliance framework based on country + industry
   await admin.rpc("assign_frameworks_for_org", { p_user_id: userId });

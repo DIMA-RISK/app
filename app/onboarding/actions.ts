@@ -1,5 +1,7 @@
 "use server";
 
+import { headers } from "next/headers";
+import { scanAuthorizationStatement } from "../../utils/scanAuth";
 import { CA_PROVINCE_CODES } from "../../utils/countries";
 import { resolveOrgWriter } from "../../utils/orgContext";
 import { createAdminClient } from "../../utils/supabase/admin";
@@ -167,16 +169,20 @@ async function getAuthedUser() {
   return user;
 }
 
-export async function queueScanJob() {
-  const user = await getAuthedUser();
-  if (!user) return { error: "Not authenticated" };
+// Queue a network scan for the active org. Needs a signed scan authorization for the
+// exact target (the database enforces this too) — returns "needs_authorization" if not.
+export async function queueScanJob(): Promise<{ error: string | null }> {
+  const resolved = await resolveOrgWriter();
+  if ("error" in resolved) return { error: resolved.error ?? "Not authenticated" };
+  if (resolved.role !== "admin") return { error: "Only owners and admins can request scans" };
+  const ownerId = resolved.ownerId;
 
-  const admin = createAdminClient(user.id);
+  const admin = createAdminClient(resolved.currentUserId);
 
   const { data: org } = await admin
     .from("organizations")
     .select("id, org_uid, org_ip")
-    .eq("user_id", user.id)
+    .eq("user_id", ownerId)
     .single();
 
   if (!org?.org_ip) return { error: null }; // no IP configured — skip scan silently
@@ -190,10 +196,14 @@ export async function queueScanJob() {
   }
   if (!target) return { error: null };
 
+  const { data: auth } = await admin.from("scan_authorizations").select("id")
+    .eq("org_owner", ownerId).eq("target", target).is("revoked_at", null).limit(1).maybeSingle();
+  if (!auth) return { error: "needs_authorization" };
+
   // Auto-derive org_uid from Supabase org id if it was never set
   const orgUid = org.org_uid ?? org.id;
   if (!org.org_uid) {
-    await admin.from("organizations").update({ org_uid: orgUid }).eq("user_id", user.id);
+    await admin.from("organizations").update({ org_uid: orgUid }).eq("user_id", ownerId);
   }
 
   // Avoid duplicate queued jobs for the same org
@@ -214,7 +224,47 @@ export async function queueScanJob() {
     status: "queued",
   });
 
+  if (error?.message?.includes("scan_rate_limited")) return { error: "You can request at most 3 scans per 24 hours." };
+  if (error?.message?.includes("scan_not_authorized")) return { error: "needs_authorization" };
   return { error: error?.message ?? null };
+}
+
+// Sign the scan authorization for the org's registered IP (owners/admins), then queue a scan.
+export async function authorizeScan(input: { signerName: string; signerTitle?: string; agree: boolean }): Promise<{ error?: string }> {
+  const resolved = await resolveOrgWriter();
+  if ("error" in resolved) return { error: resolved.error ?? "Not authenticated" };
+  if (resolved.role !== "admin") return { error: "Only owners and admins can authorize scans" };
+  if (input?.agree !== true) return { error: "Please confirm the authorization statement." };
+  const name = String(input.signerName ?? "").trim();
+  const title = String(input.signerTitle ?? "").trim();
+  if (name.length < 3 || name.length > 120) return { error: "Please type your full name." };
+  if (title.length > 120) return { error: "Title is too long." };
+
+  const admin = createAdminClient(resolved.currentUserId);
+  const { data: org } = await admin.from("organizations").select("org_name, org_ip").eq("user_id", resolved.ownerId).single();
+  let target: string | null = null;
+  try { target = scanTargetOrNull(org?.org_ip); } catch { target = null; }
+  if (!target) return { error: "Your organization has no valid public IP to scan." };
+
+  const { data: { user } } = await admin.auth.admin.getUserById(resolved.currentUserId);
+  const h = await headers();
+  const ip = (h.get("x-forwarded-for") ?? "").split(",")[0].trim() || null;
+
+  const { error } = await admin.from("scan_authorizations").insert({
+    org_owner: resolved.ownerId,
+    target,
+    signer_id: resolved.currentUserId,
+    signer_name: name,
+    signer_title: title || null,
+    signer_email: user?.email ?? null,
+    signer_ip: ip,
+    statement: scanAuthorizationStatement(org?.org_name ?? "", target),
+  });
+  if (error) return { error: error.message };
+
+  const queued = await queueScanJob();
+  if (queued.error && queued.error !== "needs_authorization") return { error: queued.error };
+  return {};
 }
 
 export type ScanStatus = {
@@ -238,6 +288,16 @@ export async function checkScanStatus(): Promise<ScanStatus> {
 
   // No IP means scan was never submitted — let the user proceed
   if (!org?.org_ip) return { done: true, failed: false, message: null, error: null };
+
+  // No signed authorization → no scan was queued; say so instead of waiting forever.
+  const { data: auth } = await admin.from("scan_authorizations").select("id")
+    .eq("org_owner", user.id).is("revoked_at", null).limit(1).maybeSingle();
+  if (!auth) {
+    return {
+      done: false, failed: true, error: null,
+      message: "The network scan hasn't started: it needs a signed scan authorization. You can sign it on the Assets & Network Scan page.",
+    };
+  }
 
   // Use the derived org_uid (same fallback as queueScanJob)
   const orgUid = org.org_uid ?? org.id;
