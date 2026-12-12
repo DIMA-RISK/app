@@ -46,7 +46,7 @@ export async function updateTaskOwner(taskId: string, name: string, email: strin
     ownerEmail = emailOrNull(email, "Owner email");
   } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(r.currentUserId);
   if (ownerEmail && !(await isOrgRecipient(admin, r.ownerId, ownerEmail))) {
     return { error: "The owner email must be someone in your organization (your domain, or an invited team member)." };
   }
@@ -66,7 +66,7 @@ export async function escalateToOwner(taskId: string): Promise<{ error?: string 
   if (!process.env.SMTP_HOST || !process.env.SMTP_USER) return { error: "Email is not configured (SMTP_HOST/SMTP_USER missing)." };
   try { uuid(taskId, "Task"); } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(r.currentUserId);
   const { data: task } = await admin.from("remediation_roadmap")
     .select("title, description, priority, due_date, assigned_to, asset_owner_email")
     .eq("id", taskId).eq("user_id", r.ownerId).maybeSingle();
@@ -121,7 +121,7 @@ export async function updateTaskStatus(
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: "Not authenticated" };
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(user.id);
 
   // Resolve the org owner's user_id + role from org_members.
   const ctx = await resolveOrgWriter();

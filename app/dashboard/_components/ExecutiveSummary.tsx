@@ -262,7 +262,19 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
           </div>
           <div className={styles.statCardSub}>
             {data.riskBand ? (
-              <span style={{ color: data.riskBand === "low" ? "#22c55e" : data.riskBand === "medium" ? "#f59e0b" : data.riskBand === "high" ? "#f97316" : "#ef4444" }}>{riskBandLabel}</span>
+              <>
+                <span style={{ color: data.riskBand === "low" ? "#22c55e" : data.riskBand === "medium" ? "#f59e0b" : data.riskBand === "high" ? "#f97316" : "#ef4444" }}>{riskBandLabel}</span>
+                {data.scoreTrend && (() => {
+                  const delta = data.riskScore - data.scoreTrend.previousScore;
+                  // Risk going DOWN is good.
+                  return (
+                    <span style={{ marginLeft: "0.4rem", color: delta < 0 ? "#22c55e" : "#ef4444" }}
+                      title={`Was ${data.scoreTrend.previousScore} on ${fmtDate(data.scoreTrend.previousAt)}`}>
+                      {delta < 0 ? "▼" : "▲"} {Math.abs(delta)} since {fmtDate(data.scoreTrend.previousAt)}
+                    </span>
+                  );
+                })()}
+              </>
             ) : (
               <span>Complete assessment to score</span>
             )}

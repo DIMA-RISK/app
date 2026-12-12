@@ -28,7 +28,7 @@ export async function inviteTeamMember(
   }
   if (!trimmedEmail) return { error: "Please enter a valid email address" };
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(ctx.currentUserId);
 
   const { data: existing } = await admin
     .from("org_invitations")
@@ -89,7 +89,7 @@ export async function revokeInvitation(invitationId: string): Promise<{ error?: 
   if (ctx.role !== "admin") return { error: "Only owners and admins can manage members" };
   try { uuid(invitationId, "Invitation"); } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(ctx.currentUserId);
   const { data: invite } = await admin
     .from("org_invitations")
     .select("id, status, accepted_by")

@@ -45,7 +45,7 @@ export async function saveOnboardingAnswers(entries: AnswerEntry[], orgProfile: 
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: "Not authenticated" };
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(user.id);
 
   // Validate everything the client sent. Server actions are public endpoints, so the
   // session/framework ids are NOT taken from the client: answers always go to the
@@ -166,7 +166,7 @@ export async function queueScanJob() {
   const user = await getAuthedUser();
   if (!user) return { error: "Not authenticated" };
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(user.id);
 
   const { data: org } = await admin
     .from("organizations")
@@ -223,7 +223,7 @@ export async function checkScanStatus(): Promise<ScanStatus> {
   const user = await getAuthedUser();
   if (!user) return { done: false, failed: false, message: null, error: "Not authenticated" };
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(user.id);
 
   const { data: org } = await admin
     .from("organizations")
@@ -276,7 +276,7 @@ export async function rescoreWithScan() {
   const user = await getAuthedUser();
   if (!user) return { error: "Not authenticated" };
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(user.id);
 
   const { data: session } = await admin
     .from("assessment_sessions")
@@ -306,7 +306,7 @@ export async function saveEditedAnswers(
 ): Promise<{ error?: string }> {
   const user = await getAuthedUser();
   if (!user) return { error: "Not authenticated" };
-  const admin = createAdminClient();
+  const admin = createAdminClient(user.id);
 
   // Resolve the org owner's user_id + require admin role (from org_members).
   const ctx = await resolveOrgWriter();

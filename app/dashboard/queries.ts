@@ -97,6 +97,8 @@ export interface DashboardData {
   orgName: string;
   greeting: string;
   riskScore: number;
+  // Previous different score from score_history (null until the score has changed once).
+  scoreTrend: { previousScore: number; previousAt: string } | null;
   riskBand: "critical" | "high" | "medium" | "low" | null;
   // The four 0–25 components that sum to the risk score (EWNAF spec §4.2), so a
   // high score can be explained (or flagged as wrong) instead of looking broken.
@@ -136,6 +138,7 @@ export async function getDashboardData(): Promise<DashboardData> {
     orgName: "Your Organization",
     greeting,
     riskScore: 0,
+    scoreTrend: null,
     riskBand: null,
     riskComponents: null,
     compliancePct: 0,
@@ -189,7 +192,7 @@ export async function getDashboardData(): Promise<DashboardData> {
 
   const orgUid = org?.org_uid ?? org?.id ?? null;
 
-  const [riskResult, compliance, remediationResult, financialResult, frameworkResult, scanResult, riskEntriesResult, maturityResult, openCountResult, openCriticalResult, breach] =
+  const [riskResult, compliance, remediationResult, financialResult, frameworkResult, scanResult, riskEntriesResult, maturityResult, openCountResult, openCriticalResult, breach, historyResult] =
     await Promise.all([
       db
         .from("risk_scores")
@@ -226,6 +229,8 @@ export async function getDashboardData(): Promise<DashboardData> {
       db.from("remediation_roadmap").select("id", { count: "exact", head: true })
         .eq("user_id", userId).eq("session_id", session.id).eq("status", "open").eq("priority", "critical"),
       getBreachBasis(db, userId),
+      db.from("score_history").select("total_score, at").eq("session_id", session.id)
+        .order("at", { ascending: false }).limit(20),
     ]);
 
   const { yes: yesCount, partial: partialCount, no: noCount, applicable, pct: compliancePct } = compliance;
@@ -274,6 +279,11 @@ export async function getDashboardData(): Promise<DashboardData> {
     orgName: org?.org_name ?? empty.orgName,
     greeting,
     riskScore: Math.round(Number(riskResult.data?.total_score ?? 0)),
+    scoreTrend: (() => {
+      const current = Math.round(Number(riskResult.data?.total_score ?? 0));
+      const prev = (historyResult.data ?? []).find((h) => Math.round(Number(h.total_score)) !== current);
+      return prev ? { previousScore: Math.round(Number(prev.total_score)), previousAt: String(prev.at) } : null;
+    })(),
     riskBand: (riskResult.data?.risk_band as DashboardData["riskBand"]) ?? null,
     // exposure_score=Volume, impact_score=Sensitivity, control_score=Third-Party,
     // likelihood_score=Compliance Gap (schema_migration.sql §4.2 mapping).
@@ -1843,7 +1853,7 @@ export async function uploadEvidenceFile(formData: FormData): Promise<{ error?: 
 
   const result = { storage_path: storagePath, file_size: file.size, original_name: originalName, content_type: contentType };
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(ctx.currentUserId);
   const { data: session } = await admin.from("assessment_sessions")
     .select("id").eq("user_id", userId)
     .order("started_at", { ascending: false }).limit(1).maybeSingle();
@@ -1971,7 +1981,7 @@ export async function deleteEvidenceFile(id: string): Promise<{ error?: string }
   if (ctx.role !== "admin") return { error: "Viewers cannot delete evidence files" };
   const { userId } = ctx;
 
-  const admin = createAdminClient();
+  const admin = createAdminClient(ctx.currentUserId);
   const { data: file } = await admin.from("evidence_files")
     .select("storage_path").eq("id", id).eq("user_id", userId).single();
 

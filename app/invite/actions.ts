@@ -12,7 +12,7 @@ async function loadInvite(invitationId: string) {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user?.email) redirect("/login");
   const id = uuid(invitationId, "Invitation");
-  const admin = createAdminClient();
+  const admin = createAdminClient(user.id);
   const { data: invite } = await admin
     .from("org_invitations")
     .select("id, org_id, role, status, invited_email")
