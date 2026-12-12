@@ -22,12 +22,11 @@ const PROBABILITY_MIDPOINT: Record<string, number> = { low: 0.10, medium: 0.35, 
 const STATUS_LABELS: Record<string, string> = { untreated: "Untreated", in_progress: "In Progress", done: "Done" };
 const FRAMEWORK_OPTIONS = ["ISO 31000", "NIST NRF", "PIPEDA", "HIPAA", "GDPR", "CA-Health"];
 
-// Flat statutory-cap fine tiers (EWNAF spec §4.3) — same ceilings the corrected
-// ROI fine math uses (ADDENDUM 21). Regulatory impact suggestion = the largest
-// applicable ceiling among the risk's tagged frameworks.
-const FRAMEWORK_FINE_TIER: Record<string, number> = { GDPR: 2000000, HIPAA: 1500000, PIPEDA: 100000 };
-function suggestRegulatory(tags: string[]): number {
-  const tiers = tags.map((t) => FRAMEWORK_FINE_TIER[t] ?? 0);
+// Regulatory impact suggestion = the largest statutory fine ceiling (CAD, from the
+// server's ref_constants: HIPAA annual cap, PIPEDA max, GDPR €20M) among the risk's
+// tagged frameworks.
+function suggestRegulatory(tags: string[], ceilings: Record<string, number>): number {
+  const tiers = tags.map((t) => ceilings[t] ?? 0);
   return tiers.length > 0 ? Math.max(0, ...tiers) : 0;
 }
 // Recovery = typical incident-response spend (the "beyond the fine" categories):
@@ -95,7 +94,7 @@ function EntryModal({
   // freezes it against auto-recompute (e.g. changing tags won't overwrite an
   // edited Regulatory value).
   const [impactDirect, setImpactDirect] = useState(entry?.impactDirect ?? suggestion.suggestedDirect);
-  const [impactRegulatory, setImpactRegulatory] = useState(entry?.impactRegulatory ?? suggestRegulatory(entry?.frameworkTags ?? []));
+  const [impactRegulatory, setImpactRegulatory] = useState(entry?.impactRegulatory ?? suggestRegulatory(entry?.frameworkTags ?? [], suggestion.fineCeilings));
   const [impactRecovery, setImpactRecovery] = useState(entry?.impactRecovery ?? suggestRecovery(suggestion.recordsAtRisk));
   const [directPrefilled, setDirectPrefilled] = useState(isNew && suggestion.suggestedDirect > 0);
   const [regPrefilled, setRegPrefilled] = useState(isNew);
@@ -109,7 +108,7 @@ function EntryModal({
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
 
-  const regSuggestion = suggestRegulatory(frameworkTags);
+  const regSuggestion = suggestRegulatory(frameworkTags, suggestion.fineCeilings);
   // Category dropdown always includes the org's stored value (legacy entries may
   // predate the healthcare category set).
   const categoryOptions = RISK_CATEGORIES.includes(category) ? RISK_CATEGORIES : [category, ...RISK_CATEGORIES];
@@ -125,7 +124,7 @@ function EntryModal({
     if (!risk) return;
     setTitle(risk.description);
     setFrameworkTags(risk.frameworks);
-    if (regPrefilled) setImpactRegulatory(suggestRegulatory(risk.frameworks));
+    if (regPrefilled) setImpactRegulatory(suggestRegulatory(risk.frameworks, suggestion.fineCeilings));
   }
 
   function toggleFramework(tag: string) {
@@ -133,7 +132,7 @@ function EntryModal({
       const next = prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag];
       // Keep the Regulatory suggestion in sync with the tags — but only while the
       // field still holds the suggestion (untouched by the user).
-      if (regPrefilled) setImpactRegulatory(suggestRegulatory(next));
+      if (regPrefilled) setImpactRegulatory(suggestRegulatory(next, suggestion.fineCeilings));
       return next;
     });
   }
@@ -268,7 +267,7 @@ function EntryModal({
               {regPrefilled && (
                 <div>
                   <strong style={{ color: "#c4a8f0" }}>Regulatory {fmtCurrency(regSuggestion)}</strong> — {regSuggestion > 0
-                    ? `worst-case fine ceiling for ${frameworkTags.filter((t) => FRAMEWORK_FINE_TIER[t]).join(", ")}`
+                    ? `worst-case fine ceiling for ${frameworkTags.filter((t) => suggestion.fineCeilings[t]).join(", ")}`
                     : "tag GDPR / HIPAA / PIPEDA below to estimate the fine ceiling"}.
                 </div>
               )}

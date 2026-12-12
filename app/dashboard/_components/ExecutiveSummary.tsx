@@ -1,6 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
+
+const noopSubscribe = () => () => {};
 import { useRouter } from "next/navigation";
 import { BarChart2, AlertTriangle, CheckCircle2, Clock, Download, RefreshCw, ArrowRight } from "lucide-react";
 import styles from "../dashboard.module.css";
@@ -147,12 +149,21 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
     setTimeout(() => setToast(null), 3000);
   }
 
+  // Greeting from the viewer's own clock (the server runs in UTC).
+  const greeting = useSyncExternalStore(
+    noopSubscribe,
+    () => { const h = new Date().getHours(); return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening"; },
+    () => data.greeting,
+  );
+
+  // Real refresh: re-runs the server queries for this page.
   function handleRefresh() {
     setRefreshing(true);
+    router.refresh();
     setTimeout(() => {
       setRefreshing(false);
-      showToast("✓ Dashboard refreshed — data is up to date");
-    }, 1800);
+      showToast("✓ Dashboard refreshed");
+    }, 800);
   }
 
   const complianceStatus =
@@ -207,7 +218,7 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
       <div className={styles.pageHeader}>
         <div className={styles.pageTitleGroup}>
           <h1 className={styles.pageTitle}>
-            {data.greeting}, {data.orgName}
+            {greeting}, {data.orgName}
           </h1>
           <p className={styles.pageSubtitle}>
             {data.hasSession
@@ -391,7 +402,7 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
                   bare lump sum. Only shown when we know how many records are exposed. */}
               {data.recordsAtRisk !== null && data.recordsAtRisk > 0 && data.perRecordRate !== null && (
                 <div
-                  title={`Based on IBM's per-record cost for a ${data.perRecordBasis} (${fmtCurrency(data.perRecordRate, data.currency)}), applied to the ${data.recordsAtRisk.toLocaleString("en-CA")} sensitive records exposed to third parties.`}
+                  title={`Based on IBM's per-record cost for a ${data.perRecordBasis} (${fmtCurrency(data.perRecordRate, data.currency)}), applied to the ${data.recordsAtRisk.toLocaleString("en-CA")} sensitive records you hold.${data.breachExtrapolated ? " IBM’s per-record figures come from breaches of up to ~114k records, so the estimate is capped there." : ""}`}
                   style={{
                     display: "flex",
                     justifyContent: "space-between",
@@ -747,7 +758,7 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
           <div className={styles.cardHeader}>
             <h2 className={styles.cardTitleLg}>Outstanding Tasks</h2>
             <span className={`${styles.badge} ${styles.badgePurple}`}>
-              {data.tasks.length} open
+              {data.openTaskCount} open
             </span>
           </div>
 

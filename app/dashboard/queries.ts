@@ -67,6 +67,55 @@ export async function getRole(): Promise<"admin" | "viewer" | null> {
   return ctx?.role ?? null;
 }
 
+// ─── Shared scoring inputs (single source of truth = the database) ───────────
+// Every page uses these instead of computing its own compliance % or breach basis,
+// so the same org never shows different numbers on different pages.
+
+type Admin = ReturnType<typeof createAdminClient>;
+
+interface ComplianceSummary {
+  total: number; yes: number; partial: number; no: number; na: number;
+  unanswered: number; applicable: number; pct: number;
+}
+
+async function getCompliance(admin: Admin, sessionId: string): Promise<ComplianceSummary> {
+  const { data } = await admin.rpc("compliance_summary", { p_session_id: sessionId });
+  const r = (Array.isArray(data) ? data[0] : data) as Record<string, number | null> | null;
+  return {
+    total: Number(r?.total ?? 0), yes: Number(r?.yes ?? 0), partial: Number(r?.partial ?? 0),
+    no: Number(r?.no ?? 0), na: Number(r?.na ?? 0), unanswered: Number(r?.unanswered ?? 0),
+    applicable: Number(r?.applicable ?? 0), pct: Math.round(Number(r?.pct ?? 0)),
+  };
+}
+
+interface BreachBasis {
+  perRecordCad: number; basis: string; recordsAtRisk: number; breachCostCad: number; extrapolated: boolean;
+}
+
+async function getBreachBasis(admin: Admin, ownerId: string): Promise<BreachBasis> {
+  const { data } = await admin.rpc("breach_basis", { p_user_id: ownerId });
+  const r = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+  return {
+    perRecordCad: Number(r?.per_record_cad ?? 0),
+    basis: String(r?.basis ?? "personal-data record"),
+    recordsAtRisk: Number(r?.records_at_risk ?? 0),
+    breachCostCad: Number(r?.breach_cost_cad ?? 0),
+    extrapolated: Boolean(r?.extrapolated),
+  };
+}
+
+// Statutory fine ceilings in CAD (from ref_constants), for the risk-register suggestion.
+async function getFineCeilingsCad(admin: Admin): Promise<Record<string, number>> {
+  const { data } = await admin.from("ref_constants").select("key, value");
+  const v = new Map((data ?? []).map((r) => [r.key as string, Number(r.value)]));
+  const usd = v.get("fx_usd_cad") ?? 0, eur = v.get("fx_eur_cad") ?? 0;
+  return {
+    HIPAA: Math.round((v.get("fine_hipaa_annual_cap_usd") ?? 0) * usd),
+    PIPEDA: Math.round(v.get("fine_pipeda_max_cad") ?? 0),
+    GDPR: Math.round((v.get("fine_gdpr_max_eur") ?? 0) * eur),
+  };
+}
+
 
 export interface RoiData {
   investmentTotal: number;
@@ -100,6 +149,8 @@ export interface DashboardData {
   recordsAtRisk: number | null;
   perRecordRate: number | null;
   perRecordBasis: string;
+  breachExtrapolated: boolean;
+  openTaskCount: number;
   currency: string;
   snapshotDate: string;
   hasSession: boolean;
@@ -111,8 +162,9 @@ export interface DashboardData {
 }
 
 export async function getDashboardData(): Promise<DashboardData> {
-  const hour = new Date().getHours();
-  const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+  // Greeting is computed in the browser (ExecutiveSummary) from the user's own clock;
+  // the server runs in UTC.
+  const greeting = "Welcome";
 
   const empty: DashboardData = {
     orgName: "Your Organization",
@@ -133,7 +185,9 @@ export async function getDashboardData(): Promise<DashboardData> {
     financialExposureMax: null,
     recordsAtRisk: null,
     perRecordRate: null,
-    perRecordBasis: "general PII",
+    perRecordBasis: "personal-data record",
+    breachExtrapolated: false,
+    openTaskCount: 0,
     currency: "CAD",
     snapshotDate: new Date().toISOString(),
     hasSession: false,
@@ -169,21 +223,19 @@ export async function getDashboardData(): Promise<DashboardData> {
 
   const orgUid = org?.org_uid ?? org?.id ?? null;
 
-  const [riskResult, responsesResult, remediationResult, financialResult, frameworkResult, scanResult, riskEntriesResult, maturityResult, qCountResult] =
+  const [riskResult, compliance, remediationResult, financialResult, frameworkResult, scanResult, riskEntriesResult, maturityResult, openCountResult, openCriticalResult, breach] =
     await Promise.all([
       admin
         .from("risk_scores")
         .select("total_score, risk_band, calculated_at, exposure_score, impact_score, control_score, likelihood_score")
         .eq("session_id", session.id)
         .maybeSingle(),
-      admin
-        .from("questionnaire_responses")
-        .select("response")
-        .eq("session_id", session.id),
+      getCompliance(admin, session.id),
       admin
         .from("remediation_roadmap")
         .select("*")
         .eq("user_id", userId)
+        .eq("session_id", session.id)
         .eq("status", "open")
         .order("priority_rank")
         .limit(10),
@@ -202,22 +254,15 @@ export async function getDashboardData(): Promise<DashboardData> {
         : Promise.resolve({ data: null, error: null }),
       admin.from("risk_register_entries").select("title, probability_band, impact_direct, impact_regulatory, impact_recovery").eq("user_id", userId),
       admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id).order("raw_score"),
-      admin.from("v_session_questions").select("question_id", { count: "exact", head: true }).eq("session_id", session.id),
+      // Real counts (the task list itself is only the top 10).
+      admin.from("remediation_roadmap").select("id", { count: "exact", head: true })
+        .eq("user_id", userId).eq("session_id", session.id).eq("status", "open"),
+      admin.from("remediation_roadmap").select("id", { count: "exact", head: true })
+        .eq("user_id", userId).eq("session_id", session.id).eq("status", "open").eq("priority", "critical"),
+      getBreachBasis(admin, userId),
     ]);
 
-  const responses = responsesResult.data ?? [];
-  const yesCount = responses.filter((r) => r.response === "yes").length;
-  const partialCount = responses.filter((r) => r.response === "partial").length;
-  const noCount = responses.filter((r) => r.response === "no").length;
-  const naCount = responses.filter((r) => r.response === "na").length;
-  // Denominator = all applicable questions (total − N/A). Unanswered count as
-  // gaps so skipped questions can't inflate compliance.
-  const totalQuestions = qCountResult.count ?? responses.length;
-  const applicable = Math.max(0, totalQuestions - naCount);
-  const compliancePct =
-    applicable > 0
-      ? Math.round(((yesCount + partialCount * 0.5) / applicable) * 100)
-      : 0;
+  const { yes: yesCount, partial: partialCount, no: noCount, applicable, pct: compliancePct } = compliance;
 
   const tasks = (remediationResult.data ?? []).map((t) => ({
     title: t.title,
@@ -234,25 +279,17 @@ export async function getDashboardData(): Promise<DashboardData> {
   if (scanResult.data?.created_at) {
     activity.push({ type: "info", text: "Network scan completed", timestamp: scanResult.data.created_at });
   }
-  if (session.started_at) {
-    activity.push({ type: "info", text: "Compliance questionnaire answers saved", timestamp: session.started_at });
+  if (session.completed_at ?? session.started_at) {
+    activity.push({ type: "info", text: "Compliance questionnaire answers saved", timestamp: session.completed_at ?? session.started_at });
   }
   activity.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 
-  // Per-record breach basis (IBM 2024 Cost of a Data Breach — per-record rates
-  // by data type). Records at risk = sensitive records × the share exposed to
-  // third parties. Kept separate from the total so the exposure figure reads as
-  // "$X total · Y records × $Z/record" rather than an unexplained lump sum.
-  const orgAny = (org ?? {}) as Record<string, unknown>;
-  const hasHealth = Boolean(orgAny.has_health_data);
-  const hasFinancial = Boolean(orgAny.has_financial_data);
-  const perRecordRate = hasHealth ? 10.93 : hasFinancial ? 5.85 : 4.35;
-  const perRecordBasis = hasHealth ? "health record" : hasFinancial ? "financial record" : "general PII record";
-  const patientRecords = Number(orgAny.patient_records_count ?? 0);
-  const sharePct = Number(orgAny.vendor_data_share_pct ?? 0);
-  const recordsAtRisk = patientRecords > 0
-    ? Math.round(patientRecords * (sharePct > 0 ? sharePct / 100 : 1))
-    : null;
+  // Per-record breach basis comes from the database (breach_basis): IBM 2025
+  // per-record cost scaled by industry, in CAD — the SAME numbers the stored breach
+  // cost was computed from, so "records × rate" on the card adds up.
+  const recordsAtRisk = breach.recordsAtRisk > 0 ? breach.recordsAtRisk : null;
+  const perRecordRate = breach.perRecordCad;
+  const perRecordBasis = breach.basis;
 
   const roi: RoiData | null =
     financialResult.data?.roi_pct != null
@@ -283,7 +320,8 @@ export async function getDashboardData(): Promise<DashboardData> {
         }
       : null,
     compliancePct,
-    openCritical: tasks.filter((t) => t.priority === "critical").length,
+    openCritical: openCriticalResult.count ?? tasks.filter((t) => t.priority === "critical").length,
+    openTaskCount: openCountResult.count ?? tasks.length,
     yesCount,
     noCount,
     partialCount,
@@ -302,6 +340,7 @@ export async function getDashboardData(): Promise<DashboardData> {
     recordsAtRisk,
     perRecordRate,
     perRecordBasis,
+    breachExtrapolated: breach.extrapolated,
     currency: financialResult.data?.currency ?? "CAD",
     snapshotDate: session.completed_at ?? new Date().toISOString(),
     hasSession: true,
@@ -458,26 +497,16 @@ export async function getComplianceData(): Promise<ComplianceData | null> {
     .maybeSingle();
   if (!session) return null;
 
-  const [maturityResult, riskResult, responsesResult, ccResult, ccrResult, qCountResult] = await Promise.all([
+  const [maturityResult, riskResult, compliance, ccResult, ccrResult] = await Promise.all([
     admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
     admin.from("risk_scores").select("total_score, risk_band").eq("session_id", session.id).maybeSingle(),
-    admin.from("questionnaire_responses").select("response").eq("session_id", session.id),
+    getCompliance(admin, session.id),
     admin.from("critical_controls").select("id, framework_id, control_ref, control_name").order("framework_id").order("id"),
     admin.from("critical_control_responses").select("control_id, present").eq("user_id", userId),
-    admin.from("v_session_questions").select("question_id", { count: "exact", head: true }).eq("session_id", session.id),
   ]);
 
-  const responses = responsesResult.data ?? [];
-  const yesCount = responses.filter((r) => r.response === "yes").length;
-  const noCount = responses.filter((r) => r.response === "no").length;
-  const partialCount = responses.filter((r) => r.response === "partial").length;
-  const naCount = responses.filter((r) => r.response === "na").length;
-  // Denominator = all applicable questions (total − N/A), NOT just the answered
-  // ones. Unanswered questions count as gaps, so skipping questions can't inflate
-  // the compliance %. (Fixes pilot "100% compliant despite mostly unanswered".)
-  const totalQuestions = qCountResult.count ?? responses.length;
-  const applicable = Math.max(0, totalQuestions - naCount);
-  const compliancePct = applicable > 0 ? Math.round(((yesCount + partialCount * 0.5) / applicable) * 100) : 0;
+  // One definition everywhere (compliance_summary): unanswered questions count as gaps.
+  const { yes: yesCount, no: noCount, partial: partialCount, na: naCount, applicable, pct: compliancePct } = compliance;
 
   const presentMap = new Map(
     (ccrResult.data ?? []).map((r) => [r.control_id as number, r.present as boolean])
@@ -586,18 +615,18 @@ export async function getGdprAssessmentData(): Promise<GdprAssessmentData | null
         };
       });
 
-    const answered = questions.filter((q) => q.response !== null);
-    const yes = answered.filter((q) => q.response === "yes").length;
-    const qYes = answered.filter((q) => q.response === "q_yes").length;
-    const compliancePct = answered.length > 0 ? Math.round(((yes + qYes * 0.5) / answered.length) * 100) : 0;
+    // Unanswered questions count as gaps (same rule as the main compliance %).
+    const yes = questions.filter((q) => q.response === "yes").length;
+    const qYes = questions.filter((q) => q.response === "q_yes").length;
+    const compliancePct = questions.length > 0 ? Math.round(((yes + qYes * 0.5) / questions.length) * 100) : 0;
 
     return { id: s.id, name: s.name, questions, compliancePct };
   });
 
-  const allAnswered = sections.flatMap((s) => s.questions).filter((q) => q.response !== null);
-  const totalYes = allAnswered.filter((q) => q.response === "yes").length;
-  const totalQYes = allAnswered.filter((q) => q.response === "q_yes").length;
-  const overallCompliancePct = allAnswered.length > 0 ? Math.round(((totalYes + totalQYes * 0.5) / allAnswered.length) * 100) : 0;
+  const allQuestions = sections.flatMap((s) => s.questions);
+  const totalYes = allQuestions.filter((q) => q.response === "yes").length;
+  const totalQYes = allQuestions.filter((q) => q.response === "q_yes").length;
+  const overallCompliancePct = allQuestions.length > 0 ? Math.round(((totalYes + totalQYes * 0.5) / allQuestions.length) * 100) : 0;
 
   const processRegister: GdprProcessEntry[] = (processResult.data ?? []).map((p) => ({
     id: p.id,
@@ -877,20 +906,16 @@ export async function getAnalyticsData(): Promise<AnalyticsData | null> {
     .maybeSingle();
   if (!session) return null;
 
-  const [maturityResult, riskResult, financialResult, responsesResult, frameworkResult] = await Promise.all([
+  const [maturityResult, riskResult, financialResult, compliance, frameworkResult] = await Promise.all([
     admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
     admin.from("risk_scores").select("total_score, risk_band, likelihood_score, impact_score, control_score, exposure_score").eq("session_id", session.id).maybeSingle(),
     admin.from("financial_impact").select("estimated_breach_cost, regulatory_fines_min, regulatory_fines_max, total_exposure_min, total_exposure_max, currency").eq("session_id", session.id).maybeSingle(),
-    admin.from("questionnaire_responses").select("response").eq("session_id", session.id),
+    getCompliance(admin, session.id),
     session.framework_id ? admin.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle() : Promise.resolve({ data: null }),
   ]);
   const frameworkName = (frameworkResult.data as { name?: string } | null)?.name ?? session.framework_id?.toUpperCase() ?? null;
 
-  const responses = responsesResult.data ?? [];
-  const applicable = responses.filter((r) => r.response !== "na").length;
-  const yes = responses.filter((r) => r.response === "yes").length;
-  const partial = responses.filter((r) => r.response === "partial").length;
-  const compliancePct = applicable > 0 ? Math.round(((yes + partial * 0.5) / applicable) * 100) : 0;
+  const compliancePct = compliance.pct;
 
   const r = riskResult.data;
   const f = financialResult.data;
@@ -972,16 +997,19 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
     .limit(1)
     .maybeSingle();
 
-  const [roadmapResult, riskResult, frameworkResult, kpiDefsResult, orgResult, maturityResult, responsesResult] = await Promise.all([
+  const roadmapQuery = admin.from("remediation_roadmap").select("*").eq("user_id", userId);
+  const [roadmapResult, riskResult, frameworkResult, kpiDefsResult, orgResult, maturityResult, compliance, breach] = await Promise.all([
     // select("*") so the new `source` column is read without naming it (PostgREST
     // schema-cache-proof — same pattern used elsewhere for freshly-added columns).
-    admin.from("remediation_roadmap").select("*").eq("user_id", userId),
+    // Only the CURRENT assessment's tasks (older sessions' tasks were mixed in).
+    session ? roadmapQuery.eq("session_id", session.id) : roadmapQuery,
     session ? admin.from("risk_scores").select("total_score, risk_band").eq("session_id", session.id).maybeSingle() : Promise.resolve({ data: null }),
     session?.framework_id ? admin.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle() : Promise.resolve({ data: null }),
     admin.from("kpi_definitions").select("*").eq("user_id", userId),
     admin.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
     session ? admin.from("maturity_scores").select("maturity_level").eq("session_id", session.id) : Promise.resolve({ data: [] as { maturity_level: number }[] }),
-    session ? admin.from("questionnaire_responses").select("response").eq("session_id", session.id) : Promise.resolve({ data: [] as { response: string }[] }),
+    session ? getCompliance(admin, session.id) : Promise.resolve(null),
+    getBreachBasis(admin, userId),
   ]);
 
   const kpiDefs: KpiDefinition[] = (kpiDefsResult.data ?? []).map((d) => ({
@@ -998,22 +1026,15 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
 
   // ── ALE inputs from the org's real profile (spec Layers 1–3) ────────────────
   const o = (orgResult.data ?? {}) as Record<string, unknown>;
-  const hasHealth = Boolean(o.has_health_data);
-  const hasFinancial = Boolean(o.has_financial_data);
-  const perRecord = hasHealth ? 10.93 : hasFinancial ? 5.85 : 4.35;
-  const records = Number(o.patient_records_count ?? 0);
-  const sharePct = Number(o.vendor_data_share_pct ?? 0);
-  const recordsAtRisk = records > 0 ? Math.round(records * (sharePct > 0 ? sharePct / 100 : 1)) : 0;
-  const assetVal = computeAssetValue(recordsAtRisk, perRecord);
+  // Asset value = the same breach basis the dashboard and financial_impact use.
+  const assetVal = computeAssetValue(1, breach.breachCostCad);
   const sensLevel = Number(o.data_sensitivity_level ?? 3);
 
   const maturityLevels = (maturityResult.data ?? []).map((m) => Number(m.maturity_level)).filter((n) => n > 0);
   const maturityLevel = maturityLevels.length > 0 ? maturityLevels.reduce((s, v) => s + v, 0) / maturityLevels.length : 3;
 
-  const resp = responsesResult.data ?? [];
-  const answered = resp.filter((r) => r.response !== "na").length;
-  const failed = resp.filter((r) => r.response === "no" || r.response === "partial").length;
-  const gapPct = answered > 0 ? (failed / answered) * 100 : 50;
+  // Same compliance definition as everywhere else (unanswered = gap).
+  const gapPct = compliance ? 100 - compliance.pct : 50;
 
   const orgAleTotal = computeOrgAle(assetVal, sensLevel);
 
@@ -1021,13 +1042,25 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
   // Priority Score (dollar-driven, spec Layer 3) so the highest-$ gaps surface
   // to the top across all frameworks. Severity then KPI break ties (e.g. when the
   // org profile can't value a gap yet, so every priority score is 0).
-  const enriched = (roadmapResult.data ?? []).map((t) => {
+  // A threat's ALE is shared by all the tasks that address it — previously each
+  // task re-added the threat's FULL ALE, so "open exposure" grew with the number of
+  // tasks and could exceed the org's total ALE.
+  const rows = roadmapResult.data ?? [];
+  const threatOf = (t: Record<string, unknown>) =>
+    aroCategoryFor(String(t.title ?? ""), String(t.category ?? "administrative"));
+  const tasksPerThreat = new Map<string, number>();
+  for (const t of rows) {
+    const th = threatOf(t);
+    tasksPerThreat.set(th, (tasksPerThreat.get(th) ?? 0) + 1);
+  }
+
+  const enriched = rows.map((t) => {
     const priority = t.priority ?? "medium";
     const category = t.category ?? "administrative";
     const effort = t.effort ?? "medium";
     const match = matchKpiForTask(kpiDefs, category, frameworkId, frameworkName);
-    const threat = aroCategoryFor(t.title ?? "", category);
-    const aleContribution = aleForThreat(assetVal, threat, sensLevel);
+    const threat = threatOf(t);
+    const aleContribution = aleForThreat(assetVal, threat, sensLevel) / (tasksPerThreat.get(threat) ?? 1);
     const gapExposure = Math.round(computeGapExposure(aleContribution, gapPct, sensLevel));
     const priorityScore = computePriorityScore(aleContribution, gapPct, sensLevel, effort, maturityLevel);
     const task: RoadmapTask = {
@@ -1131,6 +1164,7 @@ export interface RiskRegisterData {
     basis: string;
     recordsAtRisk: number;
     suggestedDirect: number;
+    fineCeilings: Record<string, number>;
   };
   role: "admin" | "viewer";
 }
@@ -1141,9 +1175,11 @@ export async function getRiskRegisterData(): Promise<RiskRegisterData | null> {
   const { userId } = ctx;
   const admin = createAdminClient();
 
-  const [{ data: rows }, { data: orgRow }] = await Promise.all([
+  const [{ data: rows }, { data: orgRow }, breach, fineCeilings] = await Promise.all([
     admin.from("risk_register_entries").select("*").eq("user_id", userId).order("created_at", { ascending: false }),
     admin.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
+    getBreachBasis(admin, userId),
+    getFineCeilingsCad(admin),
   ]);
   const toleranceThreshold = Number((orgRow as { risk_tolerance_threshold?: number } | null)?.risk_tolerance_threshold ?? DEFAULT_RISK_APPETITE_THRESHOLD);
 
@@ -1213,19 +1249,16 @@ export async function getRiskRegisterData(): Promise<RiskRegisterData | null> {
   }
   const departmentExposure = Array.from(deptMap.values()).sort((a, b) => b.exposure - a.exposure);
 
-  // Suggested direct impact for a new risk: records at risk × per-record breach
-  // cost (IBM 2024 rates), scoped by the org's exposed-record share. Same basis
-  // as the dashboard breach-exposure strip. Null when we can't infer a record
-  // count (e.g. physical risks) — the field just starts blank in that case.
-  const o = (orgRow ?? {}) as Record<string, unknown>;
-  const hasHealth = Boolean(o.has_health_data);
-  const hasFinancial = Boolean(o.has_financial_data);
-  const perRecordRate = hasHealth ? 10.93 : hasFinancial ? 5.85 : 4.35;
-  const basis = hasHealth ? "health record" : hasFinancial ? "financial record" : "general PII record";
-  const records = Number(o.patient_records_count ?? 0);
-  const sharePct = Number(o.vendor_data_share_pct ?? 0);
-  const recordsAtRisk = records > 0 ? Math.round(records * (sharePct > 0 ? sharePct / 100 : 1)) : 0;
-  const impactSuggestion = { perRecordRate, basis, recordsAtRisk, suggestedDirect: Math.round(recordsAtRisk * perRecordRate) };
+  // Suggested direct impact for a new risk = the org's breach basis (IBM 2025
+  // per-record cost × records, from the database) — the same figure the dashboard
+  // shows. Regulatory suggestion uses the statutory ceilings in CAD.
+  const impactSuggestion = {
+    perRecordRate: breach.perRecordCad,
+    basis: breach.basis,
+    recordsAtRisk: breach.recordsAtRisk,
+    suggestedDirect: Math.round(breach.breachCostCad),
+    fineCeilings,
+  };
 
   return {
     entries,
@@ -1591,19 +1624,18 @@ export async function getReportsData(): Promise<ReportsData | null> {
   const { data: session } = await admin.from("assessment_sessions").select("id, framework_id, completed_at").eq("user_id", userId).order("started_at", { ascending: false }).limit(1).maybeSingle();
   if (!session) return null;
 
-  const [riskResult, financialResult, maturityResult, roadmapResult, responsesResult] = await Promise.all([
+  const [riskResult, financialResult, maturityResult, roadmapResult, compliance] = await Promise.all([
     admin.from("risk_scores").select("total_score, risk_band, likelihood_score, impact_score, control_score, exposure_score").eq("session_id", session.id).maybeSingle(),
     admin.from("financial_impact").select("estimated_breach_cost, regulatory_fines_min, regulatory_fines_max, total_exposure_min, total_exposure_max, currency").eq("session_id", session.id).maybeSingle(),
     admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
-    admin.from("remediation_roadmap").select("title, priority, effort, description").eq("user_id", userId).order("priority_rank").limit(20),
-    admin.from("questionnaire_responses").select("response").eq("session_id", session.id),
+    // Only OPEN work belongs in the report's action list.
+    admin.from("remediation_roadmap").select("title, priority, effort, description")
+      .eq("user_id", userId).eq("session_id", session.id).neq("status", "resolved")
+      .order("priority_rank").limit(20),
+    getCompliance(admin, session.id),
   ]);
 
-  const responses = responsesResult.data ?? [];
-  const yes = responses.filter((r) => r.response === "yes").length;
-  const no = responses.filter((r) => r.response === "no").length;
-  const partial = responses.filter((r) => r.response === "partial").length;
-  const applicable = responses.filter((r) => r.response !== "na").length;
+  const { yes, no, partial, applicable, pct: compliancePct } = compliance;
   const r = riskResult.data;
   const f = financialResult.data;
 
@@ -1614,7 +1646,7 @@ export async function getReportsData(): Promise<ReportsData | null> {
     financial: { totalMin: Math.round(Number(f?.total_exposure_min ?? 0)), totalMax: Math.round(Number(f?.total_exposure_max ?? 0)), breachCost: Math.round(Number(f?.estimated_breach_cost ?? 0)), finesMin: Math.round(Number(f?.regulatory_fines_min ?? 0)), finesMax: Math.round(Number(f?.regulatory_fines_max ?? 0)), currency: f?.currency ?? "CAD" },
     domains: (maturityResult.data ?? []).map((d) => ({ domain: d.domain, rawScore: Math.round(Number(d.raw_score)), maturityLevel: d.maturity_level, label: d.label })).sort((a, b) => a.rawScore - b.rawScore),
     tasks: (roadmapResult.data ?? []).map((t) => ({ title: t.title, priority: t.priority ?? "medium", effort: t.effort ?? "medium", description: t.description ?? null })),
-    summary: { yes, no, partial, compliancePct: applicable > 0 ? Math.round(((yes + partial * 0.5) / applicable) * 100) : 0, totalControls: applicable },
+    summary: { yes, no, partial, compliancePct, totalControls: applicable },
     generatedAt: new Date().toISOString(),
   };
 }
@@ -1637,12 +1669,12 @@ export interface AlertsData {
 export async function getAlertsData(): Promise<AlertsData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
-  const { userId } = ctx;
+  const { userId, currentUserId } = ctx;
   const admin = createAdminClient();
 
   const { data: session } = await admin
     .from("assessment_sessions")
-    .select("id, framework_id, completed_at")
+    .select("id, framework_id, completed_at, started_at")
     .eq("user_id", userId)
     .order("started_at", { ascending: false })
     .limit(1)
@@ -1650,50 +1682,50 @@ export async function getAlertsData(): Promise<AlertsData | null> {
 
   if (!session) return { alerts: [] };
 
-  const [riskResult, maturityResult, roadmapResult, responsesResult, financialResult] = await Promise.all([
-    admin.from("risk_scores").select("total_score, risk_band").eq("session_id", session.id).maybeSingle(),
+  const [riskResult, maturityResult, roadmapResult, compliance, financialResult] = await Promise.all([
+    admin.from("risk_scores").select("total_score, risk_band, calculated_at").eq("session_id", session.id).maybeSingle(),
     admin.from("maturity_scores").select("domain, raw_score, maturity_level").eq("session_id", session.id).order("raw_score"),
-    admin.from("remediation_roadmap").select("id, title, priority, status, category").eq("user_id", userId).eq("status", "open").order("priority_rank").limit(8),
-    admin.from("questionnaire_responses").select("response").eq("session_id", session.id),
-    admin.from("financial_impact").select("total_exposure_max, currency").eq("session_id", session.id).maybeSingle(),
+    admin.from("remediation_roadmap").select("id, title, priority, status, category, source").eq("user_id", userId).eq("session_id", session.id).eq("status", "open").order("priority_rank").limit(8),
+    getCompliance(admin, session.id),
+    admin.from("financial_impact").select("total_exposure_max, currency, calculated_at").eq("session_id", session.id).maybeSingle(),
   ]);
 
   const alerts: Omit<AlertItem, "read">[] = [];
-  const now = new Date().toISOString();
-  const assessedAt = session.completed_at ?? now;
+  // Timestamps are when the underlying number was computed, not "now", so an alert
+  // doesn't look brand new on every page load.
+  const assessedAt = session.completed_at ?? session.started_at ?? new Date().toISOString();
+  const scoredAt = riskResult.data?.calculated_at ?? assessedAt;
 
-  const responses = responsesResult.data ?? [];
-  const applicable = responses.filter((r) => r.response !== "na").length;
-  const yes = responses.filter((r) => r.response === "yes").length;
-  const no = responses.filter((r) => r.response === "no").length;
-  const partial = responses.filter((r) => r.response === "partial").length;
-  const compliancePct = applicable > 0 ? Math.round(((yes + partial * 0.5) / applicable) * 100) : 0;
-  const band = riskResult.data?.risk_band ?? "medium";
+  const { no, partial, pct: compliancePct } = compliance;
+  const band = riskResult.data?.risk_band ?? null;
   const totalScore = Math.round(Number(riskResult.data?.total_score ?? 0));
   const fw = session.framework_id.toUpperCase();
+  // Alert ids carry the session + level, so a dismissed alert comes back when the
+  // situation changes (new assessment, or the level gets worse) instead of never.
+  const sid = String(session.id).slice(0, 8);
 
   // 1. Risk band
   if (band === "critical") {
-    alerts.push({ id: "risk-critical", type: "critical", title: "Critical Risk Level Detected",
-      body: `Your overall risk score is ${totalScore}/100 — classified as Critical. Immediate remediation is required to protect patient data and avoid regulatory penalties.`, createdAt: now });
+    alerts.push({ id: `risk-critical-${sid}`, type: "critical", title: "Critical Risk Level Detected",
+      body: `Your overall risk score is ${totalScore}/100 — classified as Critical. Immediate remediation is required to protect your sensitive data and avoid regulatory penalties.`, createdAt: scoredAt });
   } else if (band === "high") {
-    alerts.push({ id: "risk-high", type: "critical", title: "High Risk Level Detected",
-      body: `Your overall risk score is ${totalScore}/100 — classified as High. Priority action is needed on your open remediation items.`, createdAt: now });
+    alerts.push({ id: `risk-high-${sid}`, type: "critical", title: "High Risk Level Detected",
+      body: `Your overall risk score is ${totalScore}/100 — classified as High. Priority action is needed on your open remediation items.`, createdAt: scoredAt });
   }
 
   // 2. Compliance score
   if (compliancePct < 60) {
-    alerts.push({ id: "compliance-low", type: "critical", title: `Low ${fw} Compliance Score`,
-      body: `Your compliance score is ${compliancePct}%. ${no} controls are non-compliant and require immediate attention.`, createdAt: now });
+    alerts.push({ id: `compliance-low-${sid}`, type: "critical", title: `Low ${fw} Compliance Score`,
+      body: `Your compliance score is ${compliancePct}%. ${no} controls are non-compliant and require immediate attention.`, createdAt: scoredAt });
   } else if (compliancePct < 80) {
-    alerts.push({ id: "compliance-warning", type: "warning", title: `${fw} Compliance Score Needs Improvement`,
-      body: `Your compliance score is ${compliancePct}%. ${no} controls are non-compliant and ${partial} are only partially addressed.`, createdAt: now });
+    alerts.push({ id: `compliance-warning-${sid}`, type: "warning", title: `${fw} Compliance Score Needs Improvement`,
+      body: `Your compliance score is ${compliancePct}%. ${no} controls are non-compliant and ${partial} are only partially addressed.`, createdAt: scoredAt });
   }
 
   // 3. Weakest domains (score < 60, max 2)
   const weakDomains = (maturityResult.data ?? []).filter((d) => Number(d.raw_score) < 60).slice(0, 2);
   for (const d of weakDomains) {
-    alerts.push({ id: `domain-${d.domain}`, type: "warning",
+    alerts.push({ id: `domain-${d.domain}-${sid}`, type: "warning",
       title: `Weak Domain: ${d.domain}`,
       body: `Maturity level ${d.maturity_level}/5 (score: ${Math.round(Number(d.raw_score))}/100). Significant compliance gaps in this domain increase your overall risk.`,
       createdAt: assessedAt });
@@ -1707,7 +1739,9 @@ export async function getAlertsData(): Promise<AlertsData | null> {
     const label = t.title.length > 60 ? t.title.slice(0, 60) + "…" : t.title;
     alerts.push({ id: `task-${t.id}`, type: t.priority === "critical" ? "critical" : "warning",
       title: `Open Action Required: ${label}`,
-      body: `This ${t.priority}-priority ${t.category ?? "administrative"} control is still open. Resolving it will directly improve your compliance score.`,
+      body: (t as { source?: string }).source === "scan"
+        ? `This ${t.priority}-severity finding from your network scan is still open. Fixing it lowers your technical risk.`
+        : `This ${t.priority}-priority ${t.category ?? "administrative"} control is still open. Resolving it will directly improve your compliance score.`,
       createdAt: assessedAt });
   }
 
@@ -1715,7 +1749,7 @@ export async function getAlertsData(): Promise<AlertsData | null> {
   const exposure = Number(financialResult.data?.total_exposure_max ?? 0);
   if (exposure > 100000) {
     const currency = financialResult.data?.currency ?? "CAD";
-    alerts.push({ id: "financial-exposure", type: "warning",
+    alerts.push({ id: `financial-exposure-${sid}`, type: "warning",
       title: "Significant Financial Exposure",
       body: `Estimated maximum financial exposure is ${new Intl.NumberFormat("en-CA", { style: "currency", currency, maximumFractionDigits: 0 }).format(exposure)} ${currency}. Closing compliance gaps will reduce this figure.`,
       createdAt: assessedAt });
@@ -1723,7 +1757,7 @@ export async function getAlertsData(): Promise<AlertsData | null> {
 
   // 6. Assessment completed (success, only if few other alerts)
   if (session.completed_at) {
-    alerts.push({ id: "assessment-complete", type: "success",
+    alerts.push({ id: `assessment-complete-${sid}`, type: "success",
       title: "Assessment Completed",
       body: `Your ${fw} assessment was completed on ${new Date(session.completed_at).toLocaleDateString("en-CA")}. Re-assess quarterly to keep scores current.`,
       createdAt: session.completed_at });
@@ -1731,7 +1765,9 @@ export async function getAlertsData(): Promise<AlertsData | null> {
 
   const alertIds = alerts.map((a) => a.id);
   const { data: states } = alertIds.length > 0
-    ? await admin.from("alert_states").select("alert_id, read_at, dismissed_at").eq("user_id", userId).in("alert_id", alertIds)
+    // Read/dismissed state is per LOGGED-IN user (that's who the alert actions write
+    // for), so members don't share — or lose — each other's dismissals.
+    ? await admin.from("alert_states").select("alert_id, read_at, dismissed_at").eq("user_id", currentUserId).in("alert_id", alertIds)
     : { data: [] as { alert_id: string; read_at: string | null; dismissed_at: string | null }[] };
 
   const stateMap = new Map((states ?? []).map((s) => [s.alert_id, s]));

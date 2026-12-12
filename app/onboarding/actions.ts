@@ -137,6 +137,11 @@ export async function saveOnboardingAnswers(entries: AnswerEntry[], orgProfile: 
 
   if (updateError) return { error: updateError.message };
 
+  // Record when this assessment was completed (feeds alerts + activity timestamps).
+  if (session) {
+    await admin.from("assessment_sessions").update({ completed_at: new Date().toISOString() }).eq("id", session.id);
+  }
+
   return { error: null };
 }
 
