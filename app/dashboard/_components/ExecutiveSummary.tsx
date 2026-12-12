@@ -161,11 +161,11 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
 
   const complianceStatus =
     data.compliancePct >= 80
-      ? "Compliant"
+      ? "On track"
       : data.compliancePct >= 60
-      ? "At Risk"
+      ? "Needs work"
       : data.compliancePct > 0
-      ? "Non-Compliant"
+      ? "Major gaps"
       : "Pending";
 
   const complianceColor =
@@ -466,14 +466,15 @@ export default function ExecutiveSummary({ data }: { data: DashboardData }) {
                     </span>
                     <span
                       className={`${styles.badge} ${
-                        complianceStatus === "Compliant"
+                        complianceStatus === "On track"
                           ? styles.badgeLow
-                          : complianceStatus === "At Risk"
+                          : complianceStatus === "Needs work"
                           ? styles.badgeMedium
-                          : complianceStatus === "Non-Compliant"
+                          : complianceStatus === "Major gaps"
                           ? styles.badgeHigh
                           : styles.badgeGray
                       }`}
+                      title="Based on your self-assessment answers — not a certification or legal finding"
                     >
                       {complianceStatus}
                     </span>

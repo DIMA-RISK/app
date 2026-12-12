@@ -79,7 +79,8 @@ export default function EvidenceClient({ data }: { data: EvidenceData }) {
   function handleDelete(id: string) {
     setDeletingId(id);
     startTransition(async () => {
-      await deleteEvidenceFile(id);
+      const res = await deleteEvidenceFile(id);
+      if (res.error) window.alert(`Couldn't delete the file: ${res.error}`);
       setDeletingId(null);
       router.refresh();
     });

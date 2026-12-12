@@ -32,7 +32,8 @@ function SectionCard({ section, canEdit }: { section: GdprSection; canEdit: bool
     const next = order[(order.indexOf(q.response) + 1) % order.length];
     setQuestions((prev) => prev.map((item) => item.id === q.id ? { ...item, response: next } : item));
     startTransition(async () => {
-      await saveGdprResponse(q.id, next ?? null);
+      const res = await saveGdprResponse(q.id, next ?? null);
+      if (res.error) window.alert(`Couldn't save the answer: ${res.error}`);
       router.refresh();
     });
   }
@@ -216,7 +217,8 @@ export default function GdprClient({ data }: { data: GdprAssessmentData }) {
 
   async function handleDelete(id: string) {
     setDeletingId(id);
-    await deleteGdprProcess(id);
+    const res = await deleteGdprProcess(id);
+    if (res.error) window.alert(`Couldn't delete: ${res.error}`);
     setDeletingId(null);
     router.refresh();
   }

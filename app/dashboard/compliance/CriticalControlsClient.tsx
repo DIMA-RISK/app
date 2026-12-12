@@ -44,6 +44,7 @@ export default function CriticalControlsClient({
       const res = await setCriticalControl(controlId, next);
       if (res.error) {
         setItems((prev) => prev.map((c) => c.id === controlId ? { ...c, present: current } : c));
+        window.alert(`Couldn't save: ${res.error}`);
       } else {
         router.refresh();
       }

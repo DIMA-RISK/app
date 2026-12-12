@@ -97,9 +97,9 @@ export default async function CompliancePage() {
           <div className={styles.card}>
             <h2 className={`${styles.cardTitleLg} ${styles.mb1}`}>Response Summary</h2>
             {[
-              { label: "Compliant", count: data.yesCount, color: "#22c55e" },
+              { label: "In place", count: data.yesCount, color: "#22c55e" },
               { label: "Partial", count: data.partialCount, color: "#f59e0b" },
-              { label: "Non-Compliant", count: data.noCount, color: "#ef4444" },
+              { label: "Not in place", count: data.noCount, color: "#ef4444" },
               { label: "Not Applicable", count: data.naCount, color: "rgba(221,215,234,0.3)" },
             ].map(({ label, count, color }) => (
               <div key={label} className={`${styles.flex} ${styles.justifyBetween} ${styles.itemsCenter}`} style={{ padding: "0.65rem 0", borderBottom: "1px solid rgba(117,76,190,0.07)" }}>

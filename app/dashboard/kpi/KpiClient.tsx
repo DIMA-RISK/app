@@ -212,7 +212,8 @@ function AddMeetingModal({ onClose, onSaved }: { onClose: () => void; onSaved: (
           <button className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`} disabled={isPending} onClick={() => {
             startTransition(async () => {
               const res = await saveBoardMeeting(date, riskItem, notes || undefined);
-              if (!res.error) { onSaved(); onClose(); }
+              if (res.error) { window.alert(`Couldn't save the board meeting: ${res.error}`); return; }
+              onSaved(); onClose();
             });
           }}>
             {isPending ? "Saving…" : "Log Meeting"}
@@ -256,7 +257,7 @@ export default function KpiClient({ data }: { data: KpiData }) {
   async function handleDeleteKpi(id: string) {
     setDeletingKpiId(id);
     const res = await deleteKpiDefinition(id);
-    if (!res.error) router.refresh();
+    if (res.error) window.alert(`Couldn't delete the KPI: ${res.error}`); else router.refresh();
     setDeletingKpiId(null);
   }
 

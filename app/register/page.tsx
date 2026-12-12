@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { COUNTRY_LIST, type CountryOption } from "../../utils/countries";
 import { createClient } from "../../utils/supabase/client";
 import { scanTargetOrNull, ValidationError } from "../../utils/validate";
-import { completeOrgRegistration, redeemBetaCode, releaseBetaCode, emailAlreadyConfirmed } from "./actions";
+import { completeOrgRegistration, redeemBetaCode, releaseBetaCode } from "./actions";
 import styles from "./register.module.css";
 
 function codeToFlagEmoji(countryCode: string): string {
@@ -138,16 +138,11 @@ function RegisterForm() {
     }
 
     // signUpData.user is null → an account with this email already exists
-    // (Supabase obfuscates existing accounts to prevent enumeration). If it's
-    // already confirmed, no code is sent — so tell them to log in instead of
-    // dead-ending on the check-email page. If it's unconfirmed, a fresh code
-    // was resent, so continue to verification.
-    if (await emailAlreadyConfirmed(email)) {
-      await releaseBetaCode(inviteCode);
-      setError("An account with this email already exists. Please log in instead.");
-      setLoading(false);
-      return;
-    }
+    // (Supabase hides which, to prevent account enumeration — and so do we: the
+    // old public "is this email confirmed?" lookup leaked it). That account was
+    // created by an earlier attempt with its own code, so give this code back,
+    // and the check-email page tells confirmed users to log in instead.
+    await releaseBetaCode(inviteCode);
     router.push(`/register/check-email?email=${encodeURIComponent(email)}`);
   }
 

@@ -192,7 +192,7 @@ export async function getDashboardData(): Promise<DashboardData> {
 
   const orgUid = org?.org_uid ?? org?.id ?? null;
 
-  const [riskResult, compliance, remediationResult, financialResult, frameworkResult, scanResult, riskEntriesResult, maturityResult, openCountResult, openCriticalResult, breach, historyResult] =
+  const [riskResult, compliance, remediationResult, financialResult, frameworkResult, scanResult, riskEntriesResult, maturityResult, openCountResult, openCriticalResult, breach, historyResult, plan] =
     await Promise.all([
       db
         .from("risk_scores")
@@ -231,17 +231,24 @@ export async function getDashboardData(): Promise<DashboardData> {
       getBreachBasis(db, userId),
       db.from("score_history").select("total_score, at").eq("session_id", session.id)
         .order("at", { ascending: false }).limit(20),
+      // Same ordering as the Action Plan (dollar-driven priority score), so the
+      // dashboard's "next recommended action" is the plan's #1.
+      getActionPlanData(),
     ]);
 
   const { yes: yesCount, partial: partialCount, no: noCount, applicable, pct: compliancePct } = compliance;
 
-  const tasks = (remediationResult.data ?? []).map((t) => ({
-    title: t.title,
-    priority: t.priority ?? "medium",
-    effort: t.effort ?? "medium",
-    description: t.description ?? null,
-    source: ((t as { source?: string }).source === "scan" ? "scan" : "questionnaire") as "questionnaire" | "scan",
-  }));
+  const tasks = plan
+    ? plan.tasks.filter((t) => t.status !== "resolved").slice(0, 10).map((t) => ({
+        title: t.title, priority: t.priority, effort: t.effort, description: t.description, source: t.source,
+      }))
+    : (remediationResult.data ?? []).map((t) => ({
+        title: t.title,
+        priority: t.priority ?? "medium",
+        effort: t.effort ?? "medium",
+        description: t.description ?? null,
+        source: ((t as { source?: string }).source === "scan" ? "scan" : "questionnaire") as "questionnaire" | "scan",
+      }));
 
   const activity: DashboardData["activity"] = [];
   if (riskResult.data?.calculated_at) {
@@ -1285,7 +1292,7 @@ export interface QuestionnaireDomain {
 export interface QuestionnaireData {
   frameworkId: string;
   domains: QuestionnaireDomain[];
-  summary: { yes: number; no: number; partial: number; na: number; total: number; };
+  summary: { yes: number; no: number; partial: number; na: number; unanswered: number; total: number; compliancePct: number };
   role: "admin" | "viewer";
 }
 
@@ -1304,10 +1311,11 @@ export async function getQuestionnaireData(): Promise<QuestionnaireData | null> 
     .maybeSingle();
   if (!session) return null;
 
-  const [questionsResult, responsesResult, maturityResult] = await Promise.all([
+  const [questionsResult, responsesResult, maturityResult, compliance] = await Promise.all([
     db.from("v_session_questions").select("question_id, question_text, domain, compliance_statement").eq("session_id", session.id),
     db.from("questionnaire_responses").select("question_id, response").eq("session_id", session.id),
     db.from("maturity_scores").select("domain, raw_score, label, maturity_level").eq("session_id", session.id),
+    getCompliance(db, session.id),
   ]);
 
   const responseMap = new Map<number, string>();
@@ -1324,12 +1332,12 @@ export async function getQuestionnaireData(): Promise<QuestionnaireData | null> 
     domainMap.get(q.domain)!.push({
       id: q.question_id,
       text: q.question_text,
-      response: responseMap.get(q.question_id) ?? "na",
+      // Unanswered is NOT "N/A": it counts as a gap in every score.
+      response: responseMap.get(q.question_id) ?? "unanswered",
       complianceStatement: q.compliance_statement ?? null,
     });
   });
 
-  const responses = responsesResult.data ?? [];
   return {
     frameworkId: session.framework_id,
     domains: Array.from(domainMap.entries()).map(([domain, questions]) => {
@@ -1337,11 +1345,8 @@ export async function getQuestionnaireData(): Promise<QuestionnaireData | null> 
       return { domain, rawScore: m?.rawScore ?? 0, label: m?.label ?? "Initial", maturityLevel: m?.maturityLevel ?? 1, questions };
     }).sort((a, b) => a.rawScore - b.rawScore),
     summary: {
-      yes: responses.filter((r) => r.response === "yes").length,
-      no: responses.filter((r) => r.response === "no").length,
-      partial: responses.filter((r) => r.response === "partial").length,
-      na: responses.filter((r) => r.response === "na").length,
-      total: responses.length,
+      yes: compliance.yes, no: compliance.no, partial: compliance.partial, na: compliance.na,
+      unanswered: compliance.unanswered, total: compliance.total, compliancePct: compliance.pct,
     },
     role: ctx.role,
   };

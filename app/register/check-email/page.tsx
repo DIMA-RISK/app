@@ -75,6 +75,9 @@ function CheckEmailContent() {
           We&apos;ve sent a confirmation code{email ? <> to <strong>{email}</strong></> : ""}.
           Enter it below, or click the link in the email — either works, on any device.
         </p>
+        <p className={styles.subtitle} style={{ fontSize: "0.85em", opacity: 0.75 }}>
+          If this email already has a confirmed DIMA account, no code will arrive — <a href="/login" className={styles.link}>log in</a> instead.
+        </p>
       </header>
 
       <form onSubmit={handleVerify} style={{ display: "grid", gap: "0.75rem", textAlign: "left" }}>

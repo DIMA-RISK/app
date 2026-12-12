@@ -26,7 +26,8 @@ function PhaseRow({ phase, canEdit }: { phase: Iso27001Phase; canEdit: boolean }
     const next = STATUS_CYCLE[(STATUS_CYCLE.indexOf(status) + 1) % STATUS_CYCLE.length];
     setStatus(next);
     startTransition(async () => {
-      await updatePhaseStatus(phase.id, next);
+      const res = await updatePhaseStatus(phase.id, next);
+      if (res.error) window.alert(`Couldn't save: ${res.error}`);
       router.refresh();
     });
   }
@@ -73,14 +74,22 @@ function SoaClause({ clause, controls, canEdit }: { clause: string; controls: Is
     if (!canEdit) return;
     const next = !c.applicable;
     setItems((prev) => prev.map((item) => item.id === c.id ? { ...item, applicable: next, implemented: next ? item.implemented : false } : item));
-    startTransition(async () => { await updateSoaControl(c.id, next, next ? c.implemented : false); router.refresh(); });
+    startTransition(async () => {
+      const res = await updateSoaControl(c.id, next, next ? c.implemented : false);
+      if (res.error) window.alert(`Couldn't save: ${res.error}`);
+      router.refresh();
+    });
   }
 
   function toggleImplemented(c: Iso27001Control) {
     if (!canEdit || !c.applicable) return;
     const next = !c.implemented;
     setItems((prev) => prev.map((item) => item.id === c.id ? { ...item, implemented: next } : item));
-    startTransition(async () => { await updateSoaControl(c.id, c.applicable, next); router.refresh(); });
+    startTransition(async () => {
+      const res = await updateSoaControl(c.id, c.applicable, next);
+      if (res.error) window.alert(`Couldn't save: ${res.error}`);
+      router.refresh();
+    });
   }
 
   return (

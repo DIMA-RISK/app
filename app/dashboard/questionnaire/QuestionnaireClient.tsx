@@ -8,10 +8,11 @@ import { saveEditedAnswers } from "../../onboarding/actions";
 import styles from "../dashboard.module.css";
 
 const RESPONSE_COLOR: Record<string, string> = {
-  yes: "#22c55e", no: "#ef4444", partial: "#f59e0b", na: "rgba(221,215,234,0.25)",
+  yes: "#22c55e", no: "#ef4444", partial: "#f59e0b", na: "rgba(221,215,234,0.25)", unanswered: "#f87171",
 };
 const RESPONSE_LABEL: Record<string, string> = {
-  yes: "Compliant", no: "Non-Compliant", partial: "Partial", na: "N/A",
+  yes: "In place", no: "Not in place", partial: "Partial", na: "N/A",
+  unanswered: "Not answered — counts as a gap",
 };
 const ANSWER_OPTIONS: Array<"yes" | "no" | "partial" | "na"> = ["yes", "no", "partial", "na"];
 
@@ -41,10 +42,11 @@ export default function QuestionnaireClient({ data }: { data: QuestionnaireData 
 
   function save() {
     setError(null);
-    const edits = allQuestions.map((q) => ({
-      questionId: q.id,
-      response: (edited[q.id] ?? q.response) as "yes" | "no" | "partial" | "na",
-    }));
+    // Questions still left unanswered aren't sent (they stay gaps).
+    const edits = allQuestions
+      .map((q) => ({ questionId: q.id, response: edited[q.id] ?? q.response }))
+      .filter((e): e is { questionId: number; response: "yes" | "no" | "partial" | "na" } =>
+        (ANSWER_OPTIONS as string[]).includes(e.response));
     startTransition(async () => {
       const res = await saveEditedAnswers(edits);
       if (res.error) { setError(res.error); return; }
@@ -92,9 +94,12 @@ export default function QuestionnaireClient({ data }: { data: QuestionnaireData 
       {/* Summary */}
       <div className={styles.statGrid} style={{ marginBottom: "1.5rem" }}>
         {[
-          { label: "Compliant", value: data.summary.yes, color: "#22c55e", icon: styles.iconGreen },
-          { label: "Non-Compliant", value: data.summary.no, color: "#ef4444", icon: styles.iconRed },
+          { label: "In place", value: data.summary.yes, color: "#22c55e", icon: styles.iconGreen },
+          { label: "Not in place", value: data.summary.no, color: "#ef4444", icon: styles.iconRed },
           { label: "Partial", value: data.summary.partial, color: "#f59e0b", icon: styles.iconAmber },
+          ...(data.summary.unanswered > 0
+            ? [{ label: "Not answered (gaps)", value: data.summary.unanswered, color: "#f87171", icon: styles.iconRed }]
+            : []),
           { label: "Not Applicable", value: data.summary.na, color: "rgba(221,215,234,0.4)", icon: styles.iconPurple },
         ].map(({ label, value, color, icon }) => (
           <div key={label} className={styles.statCard}>
@@ -129,7 +134,7 @@ export default function QuestionnaireClient({ data }: { data: QuestionnaireData 
                 {!editing && (
                   <div className={`${styles.flex} ${styles.itemsCenter}`} style={{ gap: "0.5rem", flexShrink: 0 }}>
                     <div style={{ display: "flex", gap: 3 }}>
-                      {(["yes", "partial", "no"] as const).map((r) => {
+                      {(["yes", "partial", "no", "unanswered"] as const).map((r) => {
                         const count = domain.questions.filter((q) => q.response === r).length;
                         if (count === 0) return null;
                         return <span key={r} className={styles.dot} style={{ background: RESPONSE_COLOR[r], width: 8, height: 8 }} title={`${count} ${r}`} />;

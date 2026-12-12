@@ -407,7 +407,9 @@ export default function RiskRegisterClient({ data }: { data: RiskRegisterData })
   async function handleDelete(id: string) {
     setDeletingId(id);
     const res = await deleteRiskEntry(id);
-    if (!res.error) {
+    if (res.error) {
+      window.alert(`Couldn't delete the risk: ${res.error}`);
+    } else {
       setEntries((prev) => prev.filter((e) => e.id !== id));
     }
     setDeletingId(null);
