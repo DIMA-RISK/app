@@ -1,5 +1,6 @@
 "use server";
 
+import { resolveOrgWriter } from "../../utils/orgContext";
 import { createAdminClient } from "../../utils/supabase/admin";
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
@@ -307,18 +308,11 @@ export async function saveEditedAnswers(
   if (!user) return { error: "Not authenticated" };
   const admin = createAdminClient();
 
-  // Resolve the org owner's user_id + require admin role.
-  const { data: org } = await admin.from("organizations").select("user_id").eq("user_id", user.id).maybeSingle();
-  let ownerId = user.id;
-  if (!org) {
-    const { data: invite } = await admin
-      .from("org_invitations")
-      .select("role, organizations!inner(user_id)")
-      .eq("accepted_by", user.id).eq("status", "accepted").maybeSingle();
-    if (!invite) return { error: "Not authorized" };
-    if (invite.role !== "admin") return { error: "Viewers cannot edit answers" };
-    ownerId = (invite.organizations as unknown as { user_id: string }).user_id;
-  }
+  // Resolve the org owner's user_id + require admin role (from org_members).
+  const ctx = await resolveOrgWriter();
+  if ("error" in ctx) return ctx;
+  if (ctx.role !== "admin") return { error: "Viewers cannot edit answers" };
+  const ownerId = ctx.ownerId;
 
   const { data: session } = await admin
     .from("assessment_sessions")

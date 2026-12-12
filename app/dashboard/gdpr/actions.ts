@@ -1,20 +1,9 @@
 "use server";
 
-import { createAdminClient } from "../../../utils/supabase/admin";
+import { resolveOrgWriter } from "../../../utils/orgContext";
 import { createClient } from "../../../utils/supabase/server";
 
-async function getOwner(): Promise<{ ownerId: string; role: "admin" | "viewer" } | { error: string }> {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return { error: "Not authenticated" };
-  const admin = createAdminClient();
-  const { data: org } = await admin.from("organizations").select("user_id").eq("user_id", user.id).maybeSingle();
-  if (org) return { ownerId: user.id, role: "admin" };
-  const { data: invite } = await admin.from("org_invitations")
-    .select("role, organizations!inner(user_id)").eq("accepted_by", user.id).eq("status", "accepted").maybeSingle();
-  if (!invite) return { error: "Not authorized" };
-  return { ownerId: (invite.organizations as unknown as { user_id: string }).user_id, role: invite.role as "admin" | "viewer" };
-}
+const getOwner = resolveOrgWriter;
 
 export async function saveGdprResponse(
   questionId: number,
@@ -26,8 +15,8 @@ export async function saveGdprResponse(
   if ("error" in resolved) return resolved;
   if (resolved.role !== "admin") return { error: "Viewers cannot update assessment responses" };
 
-  const admin = createAdminClient();
-  const { error } = await admin.from("gdpr_responses").upsert(
+  const db = await createClient();
+  const { error } = await db.from("gdpr_responses").upsert(
     {
       user_id: resolved.ownerId,
       question_id: questionId,
@@ -59,7 +48,7 @@ export async function saveGdprProcess(input: {
   if ("error" in resolved) return resolved;
   if (resolved.role !== "admin") return { error: "Viewers cannot update the process register" };
 
-  const admin = createAdminClient();
+  const db = await createClient();
   const row = {
     user_id: resolved.ownerId,
     process_name: input.processName,
@@ -76,10 +65,10 @@ export async function saveGdprProcess(input: {
   };
 
   if (input.id) {
-    const { error } = await admin.from("gdpr_process_register").update(row).eq("id", input.id).eq("user_id", resolved.ownerId);
+    const { error } = await db.from("gdpr_process_register").update(row).eq("id", input.id).eq("user_id", resolved.ownerId);
     if (error) return { error: error.message };
   } else {
-    const { error } = await admin.from("gdpr_process_register").insert(row);
+    const { error } = await db.from("gdpr_process_register").insert(row);
     if (error) return { error: error.message };
   }
   return {};
@@ -89,8 +78,8 @@ export async function deleteGdprProcess(id: string): Promise<{ error?: string }>
   const resolved = await getOwner();
   if ("error" in resolved) return resolved;
   if (resolved.role !== "admin") return { error: "Viewers cannot delete process register entries" };
-  const admin = createAdminClient();
-  const { error } = await admin.from("gdpr_process_register").delete().eq("id", id).eq("user_id", resolved.ownerId);
+  const db = await createClient();
+  const { error } = await db.from("gdpr_process_register").delete().eq("id", id).eq("user_id", resolved.ownerId);
   if (error) return { error: error.message };
   return {};
 }
@@ -99,8 +88,8 @@ export async function saveGdprTargetDate(targetDate: string | null): Promise<{ e
   const resolved = await getOwner();
   if ("error" in resolved) return resolved;
   if (resolved.role !== "admin") return { error: "Viewers cannot set the target date" };
-  const admin = createAdminClient();
-  const { error } = await admin.from("organizations").update({ gdpr_target_date: targetDate }).eq("user_id", resolved.ownerId);
+  const db = await createClient();
+  const { error } = await db.from("organizations").update({ gdpr_target_date: targetDate }).eq("user_id", resolved.ownerId);
   if (error) return { error: error.message };
   return {};
 }

@@ -2,64 +2,29 @@
 
 import { createClient } from "../../utils/supabase/server";
 import { createAdminClient } from "../../utils/supabase/admin";
+import { getOrgContext, getMemberships as listMemberships } from "../../utils/orgContext";
 import {
   aroCategoryFor, ARO_LABEL, aleForThreat, orgAle as computeOrgAle,
   gapExposure as computeGapExposure, priorityScore as computePriorityScore,
   assetValue as computeAssetValue,
 } from "./_lib/ale";
 
-// ─── Org context ──────────────────────────────────────────────────────────────
-// Resolves which org's data this user should see.
-// Org owners → their own data (role: admin).
-// Accepted invited members → the inviting org's data (role: admin | viewer).
-
-interface OrgContext {
-  userId: string;           // org owner's user_id — use for all data queries
-  currentUserId: string;    // actual logged-in user — use for write operations
-  currentUserEmail: string;
-  currentUserMeta: Record<string, unknown>;
-  currentUserCreatedAt: string;
-  role: "admin" | "viewer";
+// Org context lives in utils/orgContext.ts (shared with server actions + routes).
+export async function getMemberships() {
+  return listMemberships();
 }
 
-async function getOrgContext(): Promise<OrgContext | null> {
+// Pending invitations addressed to the signed-in user (to join another org).
+export async function getMyPendingInviteCount(): Promise<number> {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
-
-  const admin = createAdminClient();
-
-  const { data: org } = await admin
-    .from("organizations")
-    .select("user_id")
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  const base = {
-    currentUserId: user.id,
-    currentUserEmail: user.email ?? "",
-    currentUserMeta: (user.user_metadata ?? {}) as Record<string, unknown>,
-    currentUserCreatedAt: user.created_at,
-  };
-
-  if (org) return { ...base, userId: user.id, role: "admin" };
-
-  const { data: invite } = await admin
+  if (!user?.email) return 0;
+  const { count } = await supabase
     .from("org_invitations")
-    .select("role, organizations!inner(user_id)")
-    .eq("accepted_by", user.id)
-    .eq("status", "accepted")
-    .maybeSingle();
-
-  if (invite) {
-    return {
-      ...base,
-      userId: (invite.organizations as unknown as { user_id: string }).user_id,
-      role: invite.role as "admin" | "viewer",
-    };
-  }
-
-  return null;
+    .select("id", { count: "exact", head: true })
+    .eq("invited_email", user.email.toLowerCase())
+    .eq("status", "pending");
+  return count ?? 0;
 }
 
 export async function getRole(): Promise<"admin" | "viewer" | null> {
@@ -71,15 +36,16 @@ export async function getRole(): Promise<"admin" | "viewer" | null> {
 // Every page uses these instead of computing its own compliance % or breach basis,
 // so the same org never shows different numbers on different pages.
 
-type Admin = ReturnType<typeof createAdminClient>;
+// Reads use the logged-in user's own client: RLS (org_members) decides what they see.
+type Db = Awaited<ReturnType<typeof createClient>>;
 
 interface ComplianceSummary {
   total: number; yes: number; partial: number; no: number; na: number;
   unanswered: number; applicable: number; pct: number;
 }
 
-async function getCompliance(admin: Admin, sessionId: string): Promise<ComplianceSummary> {
-  const { data } = await admin.rpc("compliance_summary", { p_session_id: sessionId });
+async function getCompliance(db: Db, sessionId: string): Promise<ComplianceSummary> {
+  const { data } = await db.rpc("compliance_summary", { p_session_id: sessionId });
   const r = (Array.isArray(data) ? data[0] : data) as Record<string, number | null> | null;
   return {
     total: Number(r?.total ?? 0), yes: Number(r?.yes ?? 0), partial: Number(r?.partial ?? 0),
@@ -92,8 +58,8 @@ interface BreachBasis {
   perRecordCad: number; basis: string; recordsAtRisk: number; breachCostCad: number; extrapolated: boolean;
 }
 
-async function getBreachBasis(admin: Admin, ownerId: string): Promise<BreachBasis> {
-  const { data } = await admin.rpc("breach_basis", { p_user_id: ownerId });
+async function getBreachBasis(db: Db, ownerId: string): Promise<BreachBasis> {
+  const { data } = await db.rpc("breach_basis", { p_user_id: ownerId });
   const r = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
   return {
     perRecordCad: Number(r?.per_record_cad ?? 0),
@@ -105,8 +71,8 @@ async function getBreachBasis(admin: Admin, ownerId: string): Promise<BreachBasi
 }
 
 // Statutory fine ceilings in CAD (from ref_constants), for the risk-register suggestion.
-async function getFineCeilingsCad(admin: Admin): Promise<Record<string, number>> {
-  const { data } = await admin.from("ref_constants").select("key, value");
+async function getFineCeilingsCad(db: Db): Promise<Record<string, number>> {
+  const { data } = await db.from("ref_constants").select("key, value");
   const v = new Map((data ?? []).map((r) => [r.key as string, Number(r.value)]));
   const usd = v.get("fx_usd_cad") ?? 0, eur = v.get("fx_eur_cad") ?? 0;
   return {
@@ -201,15 +167,15 @@ export async function getDashboardData(): Promise<DashboardData> {
   const ctx = await getOrgContext();
   if (!ctx) return empty;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: org } = await admin
+  const { data: org } = await db
     .from("organizations")
     .select("*")
     .eq("user_id", userId)
     .single();
 
-  const { data: session } = await admin
+  const { data: session } = await db
     .from("assessment_sessions")
     .select("id, framework_id, completed_at, started_at")
     .eq("user_id", userId)
@@ -225,13 +191,13 @@ export async function getDashboardData(): Promise<DashboardData> {
 
   const [riskResult, compliance, remediationResult, financialResult, frameworkResult, scanResult, riskEntriesResult, maturityResult, openCountResult, openCriticalResult, breach] =
     await Promise.all([
-      admin
+      db
         .from("risk_scores")
         .select("total_score, risk_band, calculated_at, exposure_score, impact_score, control_score, likelihood_score")
         .eq("session_id", session.id)
         .maybeSingle(),
-      getCompliance(admin, session.id),
-      admin
+      getCompliance(db, session.id),
+      db
         .from("remediation_roadmap")
         .select("*")
         .eq("user_id", userId)
@@ -239,27 +205,27 @@ export async function getDashboardData(): Promise<DashboardData> {
         .eq("status", "open")
         .order("priority_rank")
         .limit(10),
-      admin
+      db
         .from("financial_impact")
         .select("total_exposure_min, total_exposure_max, currency, investment_total, investment_breakdown, benefits_total_3yr, benefits_breakdown, net_benefit_3yr, roi_pct, payback_months")
         .eq("session_id", session.id)
         .maybeSingle(),
-      admin
+      db
         .from("frameworks")
         .select("name")
         .eq("id", session.framework_id)
         .maybeSingle(),
       orgUid
-        ? admin.from("fact_software_results").select("created_at").eq("org_uid", orgUid).order("created_at", { ascending: false }).limit(1).maybeSingle()
+        ? db.from("fact_software_results").select("created_at").eq("org_uid", orgUid).order("created_at", { ascending: false }).limit(1).maybeSingle()
         : Promise.resolve({ data: null, error: null }),
-      admin.from("risk_register_entries").select("title, probability_band, impact_direct, impact_regulatory, impact_recovery").eq("user_id", userId),
-      admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id).order("raw_score"),
+      db.from("risk_register_entries").select("title, probability_band, impact_direct, impact_regulatory, impact_recovery").eq("user_id", userId),
+      db.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id).order("raw_score"),
       // Real counts (the task list itself is only the top 10).
-      admin.from("remediation_roadmap").select("id", { count: "exact", head: true })
+      db.from("remediation_roadmap").select("id", { count: "exact", head: true })
         .eq("user_id", userId).eq("session_id", session.id).eq("status", "open"),
-      admin.from("remediation_roadmap").select("id", { count: "exact", head: true })
+      db.from("remediation_roadmap").select("id", { count: "exact", head: true })
         .eq("user_id", userId).eq("session_id", session.id).eq("status", "open").eq("priority", "critical"),
-      getBreachBasis(admin, userId),
+      getBreachBasis(db, userId),
     ]);
 
   const { yes: yesCount, partial: partialCount, no: noCount, applicable, pct: compliancePct } = compliance;
@@ -388,17 +354,17 @@ export async function getSettingsData(): Promise<SettingsData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
   const [{ data: org }, { data: session }] = await Promise.all([
-    admin.from("organizations").select("org_name, email, p_number, industry, org_country, dba_name, org_ip, patient_records_count, vendor_count").eq("user_id", userId).single(),
-    admin.from("assessment_sessions").select("framework_id").eq("user_id", userId).order("started_at", { ascending: false }).limit(1).maybeSingle(),
+    db.from("organizations").select("org_name, email, p_number, industry, org_country, dba_name, org_ip, patient_records_count, vendor_count").eq("user_id", userId).single(),
+    db.from("assessment_sessions").select("framework_id").eq("user_id", userId).order("started_at", { ascending: false }).limit(1).maybeSingle(),
   ]);
   if (!org) return null;
 
   const frameworkId = session?.framework_id ?? null;
   let frameworkName: string | null = frameworkId ? frameworkId.toUpperCase() : null;
   if (frameworkId) {
-    const { data: fw } = await admin.from("frameworks").select("name").eq("id", frameworkId).maybeSingle();
+    const { data: fw } = await db.from("frameworks").select("name").eq("id", frameworkId).maybeSingle();
     frameworkName = (fw as { name?: string } | null)?.name ?? frameworkName;
   }
 
@@ -432,14 +398,14 @@ export async function getUsersData(): Promise<UsersData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId, currentUserEmail, currentUserMeta, currentUserCreatedAt, role } = ctx;
-  const admin = createAdminClient();
-  const { data: org } = await admin
+  const db = await createClient();
+  const { data: org } = await db
     .from("organizations")
     .select("org_name")
     .eq("user_id", userId)
     .single();
   const name = (currentUserMeta.full_name as string | undefined) ?? currentUserEmail.split("@")[0];
-  const initials = name.split(" ").map((w: string) => w[0]).join("").toUpperCase().slice(0, 2);
+  const initials = name.split(" ").filter(Boolean).map((w: string) => w[0]).join("").toUpperCase().slice(0, 2);
   return {
     name,
     email: currentUserEmail,
@@ -486,9 +452,9 @@ export async function getComplianceData(): Promise<ComplianceData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: session } = await admin
+  const { data: session } = await db
     .from("assessment_sessions")
     .select("id, framework_id")
     .eq("user_id", userId)
@@ -498,11 +464,11 @@ export async function getComplianceData(): Promise<ComplianceData | null> {
   if (!session) return null;
 
   const [maturityResult, riskResult, compliance, ccResult, ccrResult] = await Promise.all([
-    admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
-    admin.from("risk_scores").select("total_score, risk_band").eq("session_id", session.id).maybeSingle(),
-    getCompliance(admin, session.id),
-    admin.from("critical_controls").select("id, framework_id, control_ref, control_name").order("framework_id").order("id"),
-    admin.from("critical_control_responses").select("control_id, present").eq("user_id", userId),
+    db.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
+    db.from("risk_scores").select("total_score, risk_band").eq("session_id", session.id).maybeSingle(),
+    getCompliance(db, session.id),
+    db.from("critical_controls").select("id, framework_id, control_ref, control_name").order("framework_id").order("id"),
+    db.from("critical_control_responses").select("control_id, present").eq("user_id", userId),
   ]);
 
   // One definition everywhere (compliance_summary): unanswered questions count as gaps.
@@ -586,14 +552,14 @@ export async function getGdprAssessmentData(): Promise<GdprAssessmentData | null
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
   const [sectionsResult, questionsResult, responsesResult, processResult, orgResult] = await Promise.all([
-    admin.from("gdpr_sections").select("id, name").order("id"),
-    admin.from("gdpr_questions").select("id, section_id, question, mandatory, sort_order").order("section_id").order("sort_order"),
-    admin.from("gdpr_responses").select("question_id, response, documented, comments").eq("user_id", userId),
-    admin.from("gdpr_process_register").select("id, process_name, controller_status, personal_data, special_category, children_data, lawful_basis, data_volume, transborder, gdpr_compliant, notes").eq("user_id", userId).order("created_at"),
-    admin.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
+    db.from("gdpr_sections").select("id, name").order("id"),
+    db.from("gdpr_questions").select("id, section_id, question, mandatory, sort_order").order("section_id").order("sort_order"),
+    db.from("gdpr_responses").select("question_id, response, documented, comments").eq("user_id", userId),
+    db.from("gdpr_process_register").select("id, process_name, controller_status, personal_data, special_category, children_data, lawful_basis, data_volume, transborder, gdpr_compliant, notes").eq("user_id", userId).order("created_at"),
+    db.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
   ]);
 
   const responseMap = new Map((responsesResult.data ?? []).map((r) => [r.question_id, r]));
@@ -677,13 +643,13 @@ export async function getIso27001Data(): Promise<Iso27001Data | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
   const [phasesResult, trackerResult, annexResult, soaResult] = await Promise.all([
-    admin.from("iso27001_phases").select("id, name, description").order("id"),
-    admin.from("iso27001_tracker").select("phase_id, status, notes").eq("user_id", userId),
-    admin.from("iso27001_annex_a").select("id, clause, name").order("id"),
-    admin.from("iso27001_soa").select("control_id, applicable, implemented, justification").eq("user_id", userId),
+    db.from("iso27001_phases").select("id, name, description").order("id"),
+    db.from("iso27001_tracker").select("phase_id, status, notes").eq("user_id", userId),
+    db.from("iso27001_annex_a").select("id, clause, name").order("id"),
+    db.from("iso27001_soa").select("control_id, applicable, implemented, justification").eq("user_id", userId),
   ]);
 
   const trackerMap = new Map((trackerResult.data ?? []).map((t) => [t.phase_id, t]));
@@ -790,28 +756,28 @@ export async function getKpiData(): Promise<KpiData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
   const twelveMonthsAgo = new Date();
   twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
 
-  const { data: latestSession } = await admin.from("assessment_sessions")
+  const { data: latestSession } = await db.from("assessment_sessions")
     .select("id, framework_id").eq("user_id", userId).order("started_at", { ascending: false }).limit(1).maybeSingle();
   let assignedFramework: string | null = latestSession?.framework_id ? latestSession.framework_id.toUpperCase() : null;
   if (latestSession?.framework_id) {
-    const { data: fw } = await admin.from("frameworks").select("name").eq("id", latestSession.framework_id).maybeSingle();
+    const { data: fw } = await db.from("frameworks").select("name").eq("id", latestSession.framework_id).maybeSingle();
     assignedFramework = (fw as { name?: string } | null)?.name ?? assignedFramework;
   }
 
   const [boardResult, riskEntriesResult, maturityResult, incidentsResult, orgResult, kpiDefsResult] = await Promise.all([
-    admin.from("board_meetings").select("risk_agenda_item").eq("user_id", userId).gte("meeting_date", twelveMonthsAgo.toISOString().slice(0, 10)),
-    admin.from("risk_register_entries").select("id, probability_band, impact_direct, impact_regulatory, impact_recovery, framework_tags").eq("user_id", userId),
+    db.from("board_meetings").select("risk_agenda_item").eq("user_id", userId).gte("meeting_date", twelveMonthsAgo.toISOString().slice(0, 10)),
+    db.from("risk_register_entries").select("id, probability_band, impact_direct, impact_regulatory, impact_recovery, framework_tags").eq("user_id", userId),
     latestSession
-      ? admin.from("maturity_scores").select("maturity_level").eq("session_id", latestSession.id).limit(20)
+      ? db.from("maturity_scores").select("maturity_level").eq("session_id", latestSession.id).limit(20)
       : Promise.resolve({ data: [] as { maturity_level: number }[], error: null }),
-    admin.from("security_incidents").select("severity, occurred_at, detected_at").eq("user_id", userId).not("detected_at", "is", null),
-    admin.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
-    admin.from("kpi_definitions").select("*").eq("user_id", userId).order("created_at", { ascending: true }),
+    db.from("security_incidents").select("severity, occurred_at, detected_at").eq("user_id", userId).not("detected_at", "is", null),
+    db.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
+    db.from("kpi_definitions").select("*").eq("user_id", userId).order("created_at", { ascending: true }),
   ]);
 
   const kpiDefinitions: KpiDefinition[] = (kpiDefsResult.data ?? []).map((d) => ({
@@ -895,9 +861,9 @@ export async function getAnalyticsData(): Promise<AnalyticsData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: session } = await admin
+  const { data: session } = await db
     .from("assessment_sessions")
     .select("id, framework_id")
     .eq("user_id", userId)
@@ -907,11 +873,11 @@ export async function getAnalyticsData(): Promise<AnalyticsData | null> {
   if (!session) return null;
 
   const [maturityResult, riskResult, financialResult, compliance, frameworkResult] = await Promise.all([
-    admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
-    admin.from("risk_scores").select("total_score, risk_band, likelihood_score, impact_score, control_score, exposure_score").eq("session_id", session.id).maybeSingle(),
-    admin.from("financial_impact").select("estimated_breach_cost, regulatory_fines_min, regulatory_fines_max, total_exposure_min, total_exposure_max, currency").eq("session_id", session.id).maybeSingle(),
-    getCompliance(admin, session.id),
-    session.framework_id ? admin.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle() : Promise.resolve({ data: null }),
+    db.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
+    db.from("risk_scores").select("total_score, risk_band, likelihood_score, impact_score, control_score, exposure_score").eq("session_id", session.id).maybeSingle(),
+    db.from("financial_impact").select("estimated_breach_cost, regulatory_fines_min, regulatory_fines_max, total_exposure_min, total_exposure_max, currency").eq("session_id", session.id).maybeSingle(),
+    getCompliance(db, session.id),
+    session.framework_id ? db.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle() : Promise.resolve({ data: null }),
   ]);
   const frameworkName = (frameworkResult.data as { name?: string } | null)?.name ?? session.framework_id?.toUpperCase() ?? null;
 
@@ -987,9 +953,9 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: session } = await admin
+  const { data: session } = await db
     .from("assessment_sessions")
     .select("id, framework_id")
     .eq("user_id", userId)
@@ -997,19 +963,19 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
     .limit(1)
     .maybeSingle();
 
-  const roadmapQuery = admin.from("remediation_roadmap").select("*").eq("user_id", userId);
+  const roadmapQuery = db.from("remediation_roadmap").select("*").eq("user_id", userId);
   const [roadmapResult, riskResult, frameworkResult, kpiDefsResult, orgResult, maturityResult, compliance, breach] = await Promise.all([
     // select("*") so the new `source` column is read without naming it (PostgREST
     // schema-cache-proof — same pattern used elsewhere for freshly-added columns).
     // Only the CURRENT assessment's tasks (older sessions' tasks were mixed in).
     session ? roadmapQuery.eq("session_id", session.id) : roadmapQuery,
-    session ? admin.from("risk_scores").select("total_score, risk_band").eq("session_id", session.id).maybeSingle() : Promise.resolve({ data: null }),
-    session?.framework_id ? admin.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle() : Promise.resolve({ data: null }),
-    admin.from("kpi_definitions").select("*").eq("user_id", userId),
-    admin.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
-    session ? admin.from("maturity_scores").select("maturity_level").eq("session_id", session.id) : Promise.resolve({ data: [] as { maturity_level: number }[] }),
-    session ? getCompliance(admin, session.id) : Promise.resolve(null),
-    getBreachBasis(admin, userId),
+    session ? db.from("risk_scores").select("total_score, risk_band").eq("session_id", session.id).maybeSingle() : Promise.resolve({ data: null }),
+    session?.framework_id ? db.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle() : Promise.resolve({ data: null }),
+    db.from("kpi_definitions").select("*").eq("user_id", userId),
+    db.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
+    session ? db.from("maturity_scores").select("maturity_level").eq("session_id", session.id) : Promise.resolve({ data: [] as { maturity_level: number }[] }),
+    session ? getCompliance(db, session.id) : Promise.resolve(null),
+    getBreachBasis(db, userId),
   ]);
 
   const kpiDefs: KpiDefinition[] = (kpiDefsResult.data ?? []).map((d) => ({
@@ -1173,13 +1139,13 @@ export async function getRiskRegisterData(): Promise<RiskRegisterData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
   const [{ data: rows }, { data: orgRow }, breach, fineCeilings] = await Promise.all([
-    admin.from("risk_register_entries").select("*").eq("user_id", userId).order("created_at", { ascending: false }),
-    admin.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
-    getBreachBasis(admin, userId),
-    getFineCeilingsCad(admin),
+    db.from("risk_register_entries").select("*").eq("user_id", userId).order("created_at", { ascending: false }),
+    db.from("organizations").select("*").eq("user_id", userId).maybeSingle(),
+    getBreachBasis(db, userId),
+    getFineCeilingsCad(db),
   ]);
   const toleranceThreshold = Number((orgRow as { risk_tolerance_threshold?: number } | null)?.risk_tolerance_threshold ?? DEFAULT_RISK_APPETITE_THRESHOLD);
 
@@ -1301,9 +1267,9 @@ export async function getQuestionnaireData(): Promise<QuestionnaireData | null> 
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: session } = await admin
+  const { data: session } = await db
     .from("assessment_sessions")
     .select("id, framework_id")
     .eq("user_id", userId)
@@ -1313,9 +1279,9 @@ export async function getQuestionnaireData(): Promise<QuestionnaireData | null> 
   if (!session) return null;
 
   const [questionsResult, responsesResult, maturityResult] = await Promise.all([
-    admin.from("v_session_questions").select("question_id, question_text, domain, compliance_statement").eq("session_id", session.id),
-    admin.from("questionnaire_responses").select("question_id, response").eq("session_id", session.id),
-    admin.from("maturity_scores").select("domain, raw_score, label, maturity_level").eq("session_id", session.id),
+    db.from("v_session_questions").select("question_id, question_text, domain, compliance_statement").eq("session_id", session.id),
+    db.from("questionnaire_responses").select("question_id, response").eq("session_id", session.id),
+    db.from("maturity_scores").select("domain, raw_score, label, maturity_level").eq("session_id", session.id),
   ]);
 
   const responseMap = new Map<number, string>();
@@ -1368,9 +1334,9 @@ export async function getDashboardReadiness(): Promise<DashboardReadiness | null
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: org } = await admin
+  const { data: org } = await db
     .from("organizations")
     .select("id, org_uid, org_ip")
     .eq("user_id", userId)
@@ -1378,7 +1344,7 @@ export async function getDashboardReadiness(): Promise<DashboardReadiness | null
 
   const orgUid = org?.org_uid ?? org?.id ?? null;
 
-  const { data: session } = await admin
+  const { data: session } = await db
     .from("assessment_sessions")
     .select("id")
     .eq("user_id", userId)
@@ -1391,10 +1357,10 @@ export async function getDashboardReadiness(): Promise<DashboardReadiness | null
   }
 
   const [{ count: responseCount }, scoreRow] = await Promise.all([
-    admin.from("questionnaire_responses")
+    db.from("questionnaire_responses")
       .select("id", { count: "exact", head: true })
       .eq("session_id", session.id),
-    admin.from("risk_scores")
+    db.from("risk_scores")
       .select("calculated_at")
       .eq("session_id", session.id)
       .maybeSingle(),
@@ -1402,7 +1368,7 @@ export async function getDashboardReadiness(): Promise<DashboardReadiness | null
 
   let scanCompletedAt: string | null = null;
   if (orgUid) {
-    const { data: scan } = await admin
+    const { data: scan } = await db
       .from("fact_software_results")
       .select("created_at, results")
       .eq("org_uid", orgUid)
@@ -1475,11 +1441,11 @@ export async function getAssetsData(): Promise<AssetsData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
   const [{ data: org }, { data: processRows }] = await Promise.all([
-    admin.from("organizations").select("id, org_uid, org_ip").eq("user_id", userId).single(),
-    admin.from("gdpr_process_register")
+    db.from("organizations").select("id, org_uid, org_ip").eq("user_id", userId).single(),
+    db.from("gdpr_process_register")
       .select("id, process_name, controller_status, personal_data, special_category, children_data, lawful_basis, data_volume, transborder, gdpr_compliant, notes")
       .eq("user_id", userId).order("created_at"),
   ]);
@@ -1502,7 +1468,7 @@ export async function getAssetsData(): Promise<AssetsData | null> {
   const emptyScan = { globalScore: 0, highRiskCount: 0, defenseLevel: null, overallGrade: null, devices: [], networkFindings: {}, auditFindings: {}, findings: [], categoryScores: [], processes };
   if (!orgUid) return { orgIp: org?.org_ip ?? null, auditStatus: null, ...emptyScan, scannedAt: null, noScope: true };
 
-  const { data: scan } = await admin
+  const { data: scan } = await db
     .from("fact_software_results")
     .select("results, created_at")
     .eq("org_uid", orgUid)
@@ -1618,21 +1584,21 @@ export async function getReportsData(): Promise<ReportsData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: org } = await admin.from("organizations").select("org_name, industry, org_country, email").eq("user_id", userId).single();
-  const { data: session } = await admin.from("assessment_sessions").select("id, framework_id, completed_at").eq("user_id", userId).order("started_at", { ascending: false }).limit(1).maybeSingle();
+  const { data: org } = await db.from("organizations").select("org_name, industry, org_country, email").eq("user_id", userId).single();
+  const { data: session } = await db.from("assessment_sessions").select("id, framework_id, completed_at").eq("user_id", userId).order("started_at", { ascending: false }).limit(1).maybeSingle();
   if (!session) return null;
 
   const [riskResult, financialResult, maturityResult, roadmapResult, compliance] = await Promise.all([
-    admin.from("risk_scores").select("total_score, risk_band, likelihood_score, impact_score, control_score, exposure_score").eq("session_id", session.id).maybeSingle(),
-    admin.from("financial_impact").select("estimated_breach_cost, regulatory_fines_min, regulatory_fines_max, total_exposure_min, total_exposure_max, currency").eq("session_id", session.id).maybeSingle(),
-    admin.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
+    db.from("risk_scores").select("total_score, risk_band, likelihood_score, impact_score, control_score, exposure_score").eq("session_id", session.id).maybeSingle(),
+    db.from("financial_impact").select("estimated_breach_cost, regulatory_fines_min, regulatory_fines_max, total_exposure_min, total_exposure_max, currency").eq("session_id", session.id).maybeSingle(),
+    db.from("maturity_scores").select("domain, raw_score, maturity_level, label").eq("session_id", session.id),
     // Only OPEN work belongs in the report's action list.
-    admin.from("remediation_roadmap").select("title, priority, effort, description")
+    db.from("remediation_roadmap").select("title, priority, effort, description")
       .eq("user_id", userId).eq("session_id", session.id).neq("status", "resolved")
       .order("priority_rank").limit(20),
-    getCompliance(admin, session.id),
+    getCompliance(db, session.id),
   ]);
 
   const { yes, no, partial, applicable, pct: compliancePct } = compliance;
@@ -1670,9 +1636,9 @@ export async function getAlertsData(): Promise<AlertsData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId, currentUserId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
-  const { data: session } = await admin
+  const { data: session } = await db
     .from("assessment_sessions")
     .select("id, framework_id, completed_at, started_at")
     .eq("user_id", userId)
@@ -1683,11 +1649,11 @@ export async function getAlertsData(): Promise<AlertsData | null> {
   if (!session) return { alerts: [] };
 
   const [riskResult, maturityResult, roadmapResult, compliance, financialResult] = await Promise.all([
-    admin.from("risk_scores").select("total_score, risk_band, calculated_at").eq("session_id", session.id).maybeSingle(),
-    admin.from("maturity_scores").select("domain, raw_score, maturity_level").eq("session_id", session.id).order("raw_score"),
-    admin.from("remediation_roadmap").select("id, title, priority, status, category, source").eq("user_id", userId).eq("session_id", session.id).eq("status", "open").order("priority_rank").limit(8),
-    getCompliance(admin, session.id),
-    admin.from("financial_impact").select("total_exposure_max, currency, calculated_at").eq("session_id", session.id).maybeSingle(),
+    db.from("risk_scores").select("total_score, risk_band, calculated_at").eq("session_id", session.id).maybeSingle(),
+    db.from("maturity_scores").select("domain, raw_score, maturity_level").eq("session_id", session.id).order("raw_score"),
+    db.from("remediation_roadmap").select("id, title, priority, status, category, source").eq("user_id", userId).eq("session_id", session.id).eq("status", "open").order("priority_rank").limit(8),
+    getCompliance(db, session.id),
+    db.from("financial_impact").select("total_exposure_max, currency, calculated_at").eq("session_id", session.id).maybeSingle(),
   ]);
 
   const alerts: Omit<AlertItem, "read">[] = [];
@@ -1767,7 +1733,7 @@ export async function getAlertsData(): Promise<AlertsData | null> {
   const { data: states } = alertIds.length > 0
     // Read/dismissed state is per LOGGED-IN user (that's who the alert actions write
     // for), so members don't share — or lose — each other's dismissals.
-    ? await admin.from("alert_states").select("alert_id, read_at, dismissed_at").eq("user_id", currentUserId).in("alert_id", alertIds)
+    ? await db.from("alert_states").select("alert_id, read_at, dismissed_at").eq("user_id", currentUserId).in("alert_id", alertIds)
     : { data: [] as { alert_id: string; read_at: string | null; dismissed_at: string | null }[] };
 
   const stateMap = new Map((states ?? []).map((s) => [s.alert_id, s]));
@@ -1802,13 +1768,13 @@ export async function getEvidenceData(): Promise<EvidenceData | null> {
   const ctx = await getOrgContext();
   if (!ctx) return null;
   const { userId } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
   const [filesResult, roadmapResult] = await Promise.all([
-    admin.from("evidence_files")
+    db.from("evidence_files")
       .select("id, original_name, storage_path, file_size, content_type, category, control_ref, notes, created_at")
       .eq("user_id", userId).eq("status", "active").order("created_at", { ascending: false }),
-    admin.from("remediation_roadmap").select("title, priority")
+    db.from("remediation_roadmap").select("title, priority")
       .eq("user_id", userId).eq("status", "open")
       .in("priority", ["critical", "high"]).order("priority_rank").limit(8),
   ]);
@@ -1939,11 +1905,11 @@ export async function getTopNavData(): Promise<TopNavData> {
   if (!ctx) return empty;
 
   const { userId, currentUserEmail } = ctx;
-  const admin = createAdminClient();
+  const db = await createClient();
 
   const [orgResult, sessionResult] = await Promise.all([
-    admin.from("organizations").select("org_name, org_uid, id").eq("user_id", userId).single(),
-    admin
+    db.from("organizations").select("org_name, org_uid, id").eq("user_id", userId).single(),
+    db
       .from("assessment_sessions")
       .select("id, framework_id, completed_at")
       .eq("user_id", userId)
@@ -1954,7 +1920,7 @@ export async function getTopNavData(): Promise<TopNavData> {
 
   const orgName = orgResult.data?.org_name ?? empty.orgName;
   const words = orgName.trim().split(/\s+/);
-  const orgInitials = words.slice(0, 2).map((w: string) => w[0].toUpperCase()).join("");
+  const orgInitials = words.filter(Boolean).slice(0, 2).map((w: string) => w[0].toUpperCase()).join("") || "YO";
 
   if (!sessionResult.data) {
     return { ...empty, orgName, orgInitials, userEmail: currentUserEmail };
@@ -1965,10 +1931,10 @@ export async function getTopNavData(): Promise<TopNavData> {
   const orgUid = orgResult.data?.org_uid ?? orgResult.data?.id ?? null;
 
   const [riskResult, frameworkResult, scanResult, alertsData] = await Promise.all([
-    admin.from("risk_scores").select("total_score, risk_band, calculated_at").eq("session_id", session.id).maybeSingle(),
-    admin.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle(),
+    db.from("risk_scores").select("total_score, risk_band, calculated_at").eq("session_id", session.id).maybeSingle(),
+    db.from("frameworks").select("name").eq("id", session.framework_id).maybeSingle(),
     orgUid
-      ? admin.from("fact_software_results").select("created_at").eq("org_uid", orgUid).order("created_at", { ascending: false }).limit(1).maybeSingle()
+      ? db.from("fact_software_results").select("created_at").eq("org_uid", orgUid).order("created_at", { ascending: false }).limit(1).maybeSingle()
       : Promise.resolve({ data: null, error: null }),
     getAlertsData(),
   ]);
@@ -2035,14 +2001,14 @@ export interface OrgInvitation {
 export async function getOrgInvitations(): Promise<OrgInvitation[]> {
   const ctx = await getOrgContext();
   if (!ctx || ctx.role !== "admin") return [];
-  const admin = createAdminClient();
-  const { data: org } = await admin
+  const db = await createClient();
+  const { data: org } = await db
     .from("organizations")
     .select("id")
     .eq("user_id", ctx.userId)
     .single();
   if (!org) return [];
-  const { data } = await admin
+  const { data } = await db
     .from("org_invitations")
     .select("id, invited_email, role, status, invited_at, accepted_at")
     .eq("org_id", org.id)

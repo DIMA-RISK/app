@@ -1,23 +1,10 @@
 "use server";
 
-import { createAdminClient } from "../../../utils/supabase/admin";
+import { resolveOrgWriter } from "../../../utils/orgContext";
 import { createClient } from "../../../utils/supabase/server";
 import { errorMessage, isoDate, oneOf, oneOfOrNull, str, strOrNull, uuid } from "../../../utils/validate";
 
-// Resolves the org owner + the caller's role, so KPI definitions
-// (which drive roadmap prioritization) can be restricted to admins.
-async function resolveOwner(): Promise<{ ownerId: string; role: "admin" | "viewer" } | { error: string }> {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return { error: "Not authenticated" };
-  const admin = createAdminClient();
-  const { data: org } = await admin.from("organizations").select("user_id").eq("user_id", user.id).maybeSingle();
-  if (org) return { ownerId: user.id, role: "admin" };
-  const { data: invite } = await admin.from("org_invitations")
-    .select("role, organizations!inner(user_id)").eq("accepted_by", user.id).eq("status", "accepted").maybeSingle();
-  if (!invite) return { error: "Not authorized" };
-  return { ownerId: (invite.organizations as unknown as { user_id: string }).user_id, role: invite.role as "admin" | "viewer" };
-}
+const resolveOwner = resolveOrgWriter;
 
 export type KpiPriority = "critical" | "high" | "medium" | "low";
 export type ControlCategory = "technical" | "administrative" | "physical";
@@ -53,8 +40,8 @@ export async function createKpiDefinition(input: KpiDefinitionInput): Promise<{ 
   let clean: ReturnType<typeof cleanKpiInput>;
   try { clean = cleanKpiInput(input); } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
-  const { error } = await admin.from("kpi_definitions").insert({ ...clean, user_id: resolved.ownerId });
+  const db = await createClient();
+  const { error } = await db.from("kpi_definitions").insert({ ...clean, user_id: resolved.ownerId });
   if (error) return { error: error.message };
   return {};
 }
@@ -66,8 +53,8 @@ export async function updateKpiDefinition(id: string, input: KpiDefinitionInput)
   let clean: ReturnType<typeof cleanKpiInput>;
   try { clean = cleanKpiInput(input); uuid(id, "id"); } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
-  const { error } = await admin.from("kpi_definitions")
+  const db = await createClient();
+  const { error } = await db.from("kpi_definitions")
     .update({ ...clean, updated_at: new Date().toISOString() })
     .eq("id", id).eq("user_id", resolved.ownerId);
   if (error) return { error: error.message };
@@ -79,8 +66,8 @@ export async function deleteKpiDefinition(id: string): Promise<{ error?: string 
   if ("error" in resolved) return resolved;
   if (resolved.role !== "admin") return { error: "Viewers cannot delete KPIs" };
 
-  const admin = createAdminClient();
-  const { error } = await admin.from("kpi_definitions").delete().eq("id", id).eq("user_id", resolved.ownerId);
+  const db = await createClient();
+  const { error } = await db.from("kpi_definitions").delete().eq("id", id).eq("user_id", resolved.ownerId);
   if (error) return { error: error.message };
   return {};
 }
@@ -101,8 +88,8 @@ export async function saveBoardMeeting(
       notes: strOrNull(notes, "Notes", 1000),
     };
   } catch (e) { return { error: errorMessage(e) }; }
-  const admin = createAdminClient();
-  const { error } = await admin.from("board_meetings").insert({ ...row, user_id: resolved.ownerId });
+  const db = await createClient();
+  const { error } = await db.from("board_meetings").insert({ ...row, user_id: resolved.ownerId });
   if (error) return { error: error.message };
   return {};
 }

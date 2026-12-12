@@ -1,25 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "../../../../../utils/supabase/server";
 import { createAdminClient } from "../../../../../utils/supabase/admin";
+import { getOrgContext } from "../../../../../utils/orgContext";
 
 const EVIDENCE_BUCKET = "evidence";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Evidence rows are stored under the org OWNER's user id. Resolve the caller to
-// that owner (themselves, or the org that accepted their invitation) so invited
-// members can download their org's files too.
-async function resolveOwnerId(admin: ReturnType<typeof createAdminClient>, userId: string): Promise<string | null> {
-  const { data: org } = await admin.from("organizations").select("user_id").eq("user_id", userId).maybeSingle();
-  if (org) return userId;
-  const { data: invites } = await admin
-    .from("org_invitations")
-    .select("organizations!inner(user_id)")
-    .eq("accepted_by", userId)
-    .eq("status", "accepted")
-    .limit(1);
-  const first = invites?.[0] as unknown as { organizations: { user_id: string } } | undefined;
-  return first?.organizations.user_id ?? null;
-}
 
 export async function GET(
   _req: NextRequest,
@@ -32,11 +18,13 @@ export async function GET(
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return new NextResponse("Unauthorized", { status: 401 });
 
-  const admin = createAdminClient();
-  const ownerId = await resolveOwnerId(admin, user.id);
-  if (!ownerId) return new NextResponse("Not found", { status: 404 });
+  // Evidence rows are keyed by the org owner's id; membership decides access.
+  const ctx = await getOrgContext();
+  if (!ctx) return new NextResponse("Not found", { status: 404 });
+  const ownerId = ctx.userId;
 
-  const { data: file } = await admin
+  const admin = createAdminClient();
+  const { data: file } = await supabase
     .from("evidence_files")
     .select("storage_path, original_name, content_type")
     .eq("id", id)

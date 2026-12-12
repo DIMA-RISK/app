@@ -1,6 +1,6 @@
 "use server";
 
-import { createAdminClient } from "../../../utils/supabase/admin";
+import { resolveOrgWriter } from "../../../utils/orgContext";
 import { createClient } from "../../../utils/supabase/server";
 import {
   bool, errorMessage, num, numOrNull, oneOf, oneOfOrNull, str, strOrNull, stringArray, uuid,
@@ -53,29 +53,7 @@ function cleanRiskInput(input: unknown) {
   };
 }
 
-async function resolveOwner(): Promise<{ ownerId: string; role: "admin" | "viewer" } | { error: string }> {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return { error: "Not authenticated" };
-
-  const admin = createAdminClient();
-  const { data: org } = await admin.from("organizations").select("user_id").eq("user_id", user.id).maybeSingle();
-
-  if (org) return { ownerId: user.id, role: "admin" };
-
-  const { data: invite } = await admin
-    .from("org_invitations")
-    .select("role, organizations!inner(user_id)")
-    .eq("accepted_by", user.id)
-    .eq("status", "accepted")
-    .maybeSingle();
-
-  if (!invite) return { error: "Not authorized" };
-  return {
-    ownerId: (invite.organizations as unknown as { user_id: string }).user_id,
-    role: invite.role as "admin" | "viewer",
-  };
-}
+const resolveOwner = resolveOrgWriter;
 
 export async function createRiskEntry(input: RiskEntryInput): Promise<{ error?: string }> {
   const resolved = await resolveOwner();
@@ -85,8 +63,8 @@ export async function createRiskEntry(input: RiskEntryInput): Promise<{ error?: 
   let clean: ReturnType<typeof cleanRiskInput>;
   try { clean = cleanRiskInput(input); } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
-  const { error } = await admin.from("risk_register_entries").insert({
+  const db = await createClient();
+  const { error } = await db.from("risk_register_entries").insert({
     ...clean,
     user_id: resolved.ownerId,
   });
@@ -103,8 +81,8 @@ export async function updateRiskEntry(id: string, input: RiskEntryInput): Promis
   let clean: ReturnType<typeof cleanRiskInput>;
   try { clean = cleanRiskInput(input); uuid(id, "id"); } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
-  const { error } = await admin
+  const db = await createClient();
+  const { error } = await db
     .from("risk_register_entries")
     .update({ ...clean, updated_at: new Date().toISOString() })
     .eq("id", id)
@@ -120,8 +98,8 @@ export async function deleteRiskEntry(id: string): Promise<{ error?: string }> {
   if (resolved.role !== "admin") return { error: "Viewers cannot delete risk entries" };
   try { uuid(id, "id"); } catch (e) { return { error: errorMessage(e) }; }
 
-  const admin = createAdminClient();
-  const { error } = await admin
+  const db = await createClient();
+  const { error } = await db
     .from("risk_register_entries")
     .delete()
     .eq("id", id)
@@ -139,8 +117,8 @@ export async function saveRiskTolerance(threshold: number): Promise<{ error?: st
     return { error: "Enter a valid threshold amount" };
   }
 
-  const admin = createAdminClient();
-  const { error } = await admin
+  const db = await createClient();
+  const { error } = await db
     .from("organizations")
     .update({ risk_tolerance_threshold: threshold })
     .eq("user_id", resolved.ownerId);

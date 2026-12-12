@@ -20,6 +20,7 @@ function InviteModal({ onClose, onSuccess }: { onClose: () => void; onSuccess: (
       if (res.error) {
         setError(res.error);
       } else {
+        if (res.notice) window.alert(res.notice);
         onSuccess();
         onClose();
       }

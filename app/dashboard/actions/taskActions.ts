@@ -1,6 +1,7 @@
 "use server";
 
 import nodemailer from "nodemailer";
+import { resolveOrgWriter } from "../../../utils/orgContext";
 import { createAdminClient } from "../../../utils/supabase/admin";
 import { createClient } from "../../../utils/supabase/server";
 import { emailOrNull, errorMessage, escapeHtml, str, uuid } from "../../../utils/validate";
@@ -31,20 +32,7 @@ async function isOrgRecipient(admin: ReturnType<typeof createAdminClient>, owner
   return !FREEMAIL.has(toDomain) && ownerEmails.some((e) => domainOf(e) === toDomain);
 }
 
-// Resolve the acting user → the org owner's user_id + their role. Org owners are
-// admins; invited members carry their invitation role.
-async function resolveOrgAdmin(): Promise<{ ownerId: string; role: "admin" | "viewer" } | { error: string }> {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return { error: "Not authenticated" };
-  const admin = createAdminClient();
-  const { data: org } = await admin.from("organizations").select("user_id").eq("user_id", user.id).maybeSingle();
-  if (org) return { ownerId: user.id, role: "admin" };
-  const { data: invite } = await admin.from("org_invitations")
-    .select("role, organizations!inner(user_id)").eq("accepted_by", user.id).eq("status", "accepted").maybeSingle();
-  if (!invite) return { error: "Not authorized" };
-  return { ownerId: (invite.organizations as unknown as { user_id: string }).user_id, role: invite.role as "admin" | "viewer" };
-}
+const resolveOrgAdmin = resolveOrgWriter;
 
 // Set/clear the asset owner (name + email) on a roadmap task (spec §4).
 export async function updateTaskOwner(taskId: string, name: string, email: string): Promise<{ error?: string }> {
@@ -135,27 +123,11 @@ export async function updateTaskStatus(
 
   const admin = createAdminClient();
 
-  // Resolve the org owner's user_id (same logic as getOrgContext)
-  const { data: org } = await admin
-    .from("organizations")
-    .select("user_id")
-    .eq("user_id", user.id)
-    .maybeSingle();
-
-  let ownerId = user.id;
-
-  if (!org) {
-    const { data: invite } = await admin
-      .from("org_invitations")
-      .select("role, organizations!inner(user_id)")
-      .eq("accepted_by", user.id)
-      .eq("status", "accepted")
-      .maybeSingle();
-
-    if (!invite) return { error: "Not authorized" };
-    if (invite.role !== "admin") return { error: "Viewers cannot update task status" };
-    ownerId = (invite.organizations as unknown as { user_id: string }).user_id;
-  }
+  // Resolve the org owner's user_id + role from org_members.
+  const ctx = await resolveOrgWriter();
+  if ("error" in ctx) return ctx;
+  if (ctx.role !== "admin") return { error: "Viewers cannot update task status" };
+  const ownerId = ctx.ownerId;
 
   const { data: task } = await admin
     .from("remediation_roadmap")

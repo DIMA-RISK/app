@@ -76,36 +76,35 @@ export async function middleware(request: NextRequest) {
           return NextResponse.redirect(new URL("/welcome", request.url));
         }
       } else {
-        // ── Invited-member path ─────────────────────────────────────────
-        // Use service role to look up (and possibly auto-accept) the invite
-        const admin = createAdminSupabase(
-          process.env.NEXT_PUBLIC_SUPABASE_URL!,
-          process.env.SUPABASE_SERVICE_ROLE_KEY!,
-        );
+        // ── Member path (invited into someone else's org) ───────────────
+        const { data: membership } = await supabase
+          .from("org_members")
+          .select("org_id")
+          .eq("user_id", user.id)
+          .limit(1);
 
-        const { data: invite } = await admin
-          .from("org_invitations")
-          .select("id, status")
-          .eq("invited_email", user.email ?? "")
-          .in("status", ["pending", "accepted"])
-          .limit(1)
-          .maybeSingle();
-
-        if (invite) {
-          // Auto-accept pending invite on first login
-          if (invite.status === "pending") {
-            await admin
-              .from("org_invitations")
-              .update({ status: "accepted", accepted_by: user.id, accepted_at: new Date().toISOString() })
-              .eq("id", invite.id);
-          }
-          // Member: treat like a completed onboarding owner
+        if ((membership ?? []).length > 0) {
           if (isPublic || pathname.startsWith("/welcome") || pathname.startsWith("/onboarding")) {
             return NextResponse.redirect(new URL("/dashboard", request.url));
           }
-          // Allow dashboard access — fall through to supabaseResponse
+          // Dashboard access allowed — fall through.
         } else {
-          // No org, no invite — redirect away from protected routes
+          // Not in any org yet: a pending invitation is accepted explicitly at /invite.
+          const admin = createAdminSupabase(
+            process.env.NEXT_PUBLIC_SUPABASE_URL!,
+            process.env.SUPABASE_SERVICE_ROLE_KEY!,
+          );
+          const { data: invite } = await admin
+            .from("org_invitations")
+            .select("id")
+            .eq("invited_email", (user.email ?? "").toLowerCase())
+            .eq("status", "pending")
+            .limit(1)
+            .maybeSingle();
+
+          if (invite) {
+            return NextResponse.redirect(new URL("/invite", request.url));
+          }
           if (!isPublic) {
             return NextResponse.redirect(new URL("/login", request.url));
           }
