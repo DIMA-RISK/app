@@ -415,7 +415,7 @@ async function regenerateRoadmap(
   if (passingIds.length > 0) {
     await admin
       .from("remediation_roadmap")
-      .update({ status: "resolved" })
+      .update({ status: "resolved", resolution_note: "Answered \"yes\" in the compliance questionnaire (self-attested)." })
       .eq("session_id", sessionId)
       .in("question_id", passingIds)
       .neq("status", "resolved");

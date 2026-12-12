@@ -945,10 +945,14 @@ export interface RoadmapTask {
   threat: string;
   gapExposure: number;
   priorityScore: number;
+  // Proof recorded when the task was resolved (null for older resolved tasks).
+  resolution: { evidenceName: string | null; note: string | null; resolvedAt: string | null } | null;
 }
 
 export interface ActionPlanData {
   tasks: RoadmapTask[];
+  // The org's evidence library, offered when resolving a task.
+  evidenceFiles: { id: string; name: string }[];
   riskScore: number;
   riskBand: string;
   // Org-wide Annualized Loss Exposure across all threat categories, and the
@@ -974,7 +978,7 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
     .maybeSingle();
 
   const roadmapQuery = db.from("remediation_roadmap").select("*").eq("user_id", userId);
-  const [roadmapResult, riskResult, frameworkResult, kpiDefsResult, orgResult, maturityResult, compliance, breach] = await Promise.all([
+  const [roadmapResult, riskResult, frameworkResult, kpiDefsResult, orgResult, maturityResult, compliance, breach, evidenceResult] = await Promise.all([
     // select("*") so the new `source` column is read without naming it (PostgREST
     // schema-cache-proof — same pattern used elsewhere for freshly-added columns).
     // Only the CURRENT assessment's tasks (older sessions' tasks were mixed in).
@@ -986,7 +990,11 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
     session ? db.from("maturity_scores").select("maturity_level").eq("session_id", session.id) : Promise.resolve({ data: [] as { maturity_level: number }[] }),
     session ? getCompliance(db, session.id) : Promise.resolve(null),
     getBreachBasis(db, userId),
+    db.from("evidence_files").select("id, original_name").eq("user_id", userId).eq("status", "active")
+      .order("created_at", { ascending: false }),
   ]);
+  const evidenceFiles = (evidenceResult.data ?? []).map((e) => ({ id: e.id as string, name: e.original_name as string }));
+  const evidenceName = new Map(evidenceFiles.map((e) => [e.id, e.name]));
 
   const kpiDefs: KpiDefinition[] = (kpiDefsResult.data ?? []).map((d) => ({
     id: d.id, name: d.name,
@@ -1056,6 +1064,13 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
       threat: ARO_LABEL[threat],
       gapExposure,
       priorityScore: Math.round(priorityScore * 100) / 100,
+      resolution: t.status === "resolved" && (t.resolution_evidence_id || t.resolution_note)
+        ? {
+            evidenceName: t.resolution_evidence_id ? (evidenceName.get(t.resolution_evidence_id as string) ?? "Evidence file") : null,
+            note: (t.resolution_note as string | null) ?? null,
+            resolvedAt: (t.resolved_at as string | null) ?? null,
+          }
+        : null,
     };
     return {
       task,
@@ -1077,6 +1092,7 @@ export async function getActionPlanData(): Promise<ActionPlanData | null> {
 
   return {
     tasks: enriched.map((e) => e.task),
+    evidenceFiles,
     riskScore: Math.round(Number(riskResult.data?.total_score ?? 0)),
     riskBand: riskResult.data?.risk_band ?? "unknown",
     orgAle: Math.round(orgAleTotal),
@@ -1784,9 +1800,11 @@ export async function getEvidenceData(): Promise<EvidenceData | null> {
     db.from("evidence_files")
       .select("id, original_name, storage_path, file_size, content_type, category, control_ref, notes, created_at")
       .eq("user_id", userId).eq("status", "active").order("created_at", { ascending: false }),
+    // "Needs evidence" = tasks marked resolved WITHOUT an evidence file attached
+    // (resolved with a note only, or before evidence was required).
     db.from("remediation_roadmap").select("title, priority")
-      .eq("user_id", userId).eq("status", "open")
-      .in("priority", ["critical", "high"]).order("priority_rank").limit(8),
+      .eq("user_id", userId).eq("status", "resolved").is("resolution_evidence_id", null)
+      .order("priority_rank").limit(8),
   ]);
 
   const files = (filesResult.data ?? []).map((f) => ({
@@ -1801,9 +1819,7 @@ export async function getEvidenceData(): Promise<EvidenceData | null> {
     createdAt: f.created_at,
   }));
 
-  const uploadedNames = new Set(files.map((f) => f.originalName.toLowerCase()));
   const missingControls = (roadmapResult.data ?? [])
-    .filter((t) => !uploadedNames.has(t.title.toLowerCase()))
     .map((t) => ({ title: t.title, priority: t.priority ?? "medium" }));
 
   return { files, missingControls };

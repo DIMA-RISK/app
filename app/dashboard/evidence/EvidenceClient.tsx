@@ -186,8 +186,8 @@ export default function EvidenceClient({ data }: { data: EvidenceData }) {
         {data.missingControls.length > 0 && (
           <div className={styles.card}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
-              <div style={{ fontWeight: 700, color: "#ddd7ea", fontSize: "0.95rem" }}>Needs Evidence</div>
-              <span className={`${styles.badge} ${styles.badgeCritical}`}>{data.missingControls.length} open</span>
+              <div style={{ fontWeight: 700, color: "#ddd7ea", fontSize: "0.95rem" }} title="Tasks marked resolved without an evidence file attached">Resolved without evidence</div>
+              <span className={`${styles.badge} ${styles.badgeCritical}`}>{data.missingControls.length} without a file</span>
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 0 }}>
               {data.missingControls.map((c, i) => (

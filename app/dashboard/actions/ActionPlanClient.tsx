@@ -64,6 +64,56 @@ function OwnerModal({ task, onClose, onSaved }: { task: RoadmapTask; onClose: ()
   );
 }
 
+// Resolving a task needs proof: an evidence file from the library, or a note.
+function ResolveModal({ task, evidenceFiles, onClose, onConfirm }: {
+  task: RoadmapTask;
+  evidenceFiles: ActionPlanData["evidenceFiles"];
+  onClose: () => void;
+  onConfirm: (evidenceId: string | null, note: string) => Promise<string | null>;
+}) {
+  const [evidenceId, setEvidenceId] = useState("");
+  const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [pending, startTransition] = useTransition();
+  const ok = evidenceId !== "" || note.trim().length >= 20;
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(10,8,20,0.75)", backdropFilter: "blur(4px)", display: "flex", alignItems: "center", justifyContent: "center", padding: "1rem" }} onClick={onClose}>
+      <div className={styles.card} style={{ width: "100%", maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+        <div className={`${styles.flex} ${styles.justifyBetween} ${styles.itemsCenter} ${styles.mb1}`}>
+          <h2 className={styles.cardTitleLg}>Mark as resolved</h2>
+          <button onClick={onClose} style={{ background: "none", border: "none", color: "rgba(221,215,234,0.5)", cursor: "pointer" }}><X size={18} /></button>
+        </div>
+        <p className={styles.textXs} style={{ color: "rgba(221,215,234,0.5)", marginBottom: "0.85rem" }}>{task.title}</p>
+        <div className={styles.field} style={{ marginBottom: "0.75rem" }}>
+          <label className={styles.fieldLabel}>Evidence file</label>
+          <select className={styles.fieldInput} value={evidenceId} onChange={(e) => setEvidenceId(e.target.value)}>
+            <option value="">{evidenceFiles.length > 0 ? "— choose a file —" : "No files uploaded yet"}</option>
+            {evidenceFiles.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+          </select>
+          <span className={styles.textXs} style={{ color: "rgba(221,215,234,0.4)" }}>
+            Upload new files on the <a href="/dashboard/evidence" style={{ color: "#c4a8f0" }}>Evidence</a> page.
+          </span>
+        </div>
+        <div className={styles.field} style={{ marginBottom: "1rem" }}>
+          <label className={styles.fieldLabel}>How was it resolved? <span style={{ color: "rgba(221,215,234,0.4)" }}>{evidenceId ? "(optional)" : "(required without a file, 20+ characters)"}</span></label>
+          <textarea className={styles.fieldInput} rows={3} value={note} onChange={(e) => setNote(e.target.value)}
+            placeholder="e.g. MFA enforced for all staff accounts in Microsoft 365 on Dec 10; policy signed by the CEO." />
+        </div>
+        {error && <div style={{ padding: "0.5rem 0.8rem", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 8, fontSize: "0.78rem", color: "#f87171", marginBottom: "0.85rem" }}>{error}</div>}
+        <div className={`${styles.flex} ${styles.gap08}`} style={{ justifyContent: "flex-end" }}>
+          <button className={`${styles.btn} ${styles.btnGhost} ${styles.btnSm}`} onClick={onClose}>Cancel</button>
+          <button className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`} disabled={pending || !ok} onClick={() => {
+            startTransition(async () => {
+              const err = await onConfirm(evidenceId || null, note.trim());
+              if (err) setError(err);
+            });
+          }}>{pending ? "Saving…" : "Mark resolved"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function exportCsv(tasks: ActionPlanData["tasks"]) {
   const headers = ["Title", "Description", "Category", "Threat", "Annual Exposure", "Priority Score", "Source", "Priority", "Effort", "Status", "Owner", "Due Date"];
   const rows = tasks.map((t) => [
@@ -100,6 +150,7 @@ export default function ActionPlanClient({ data }: { data: ActionPlanData }) {
   const [isPending, startTransition] = useTransition();
 
   const [ownerTask, setOwnerTask] = useState<RoadmapTask | null>(null);
+  const [resolveTask, setResolveTask] = useState<RoadmapTask | null>(null);
   const [escalatingId, setEscalatingId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -132,15 +183,29 @@ export default function ActionPlanClient({ data }: { data: ActionPlanData }) {
   function handleStatusClick(taskId: string, currentStatus: string) {
     if (data.role !== "admin" || pendingId) return;
     const nextStatus = STATUS_CYCLE[currentStatus] ?? "open";
+    if (nextStatus === "resolved") {
+      // Resolving needs proof — ask for it first.
+      const t = tasks.find((x) => x.id === taskId);
+      if (t) setResolveTask(t);
+      return;
+    }
+    applyStatus(taskId, currentStatus, nextStatus);
+  }
+
+  function applyStatus(
+    taskId: string, currentStatus: string, nextStatus: "open" | "in_progress" | "resolved",
+    resolution?: { evidenceId: string | null; note: string },
+  ) {
     setPendingId(taskId);
     // Optimistic update
     setTasks((prev) => prev.map((t) => t.id === taskId ? { ...t, status: nextStatus } : t));
     const task = tasks.find((t) => t.id === taskId);
     startTransition(async () => {
-      const result = await updateTaskStatus(taskId, nextStatus);
+      const result = await updateTaskStatus(taskId, nextStatus, resolution);
       if (result.error) {
         // Revert on failure
         setTasks((prev) => prev.map((t) => t.id === taskId ? { ...t, status: currentStatus } : t));
+        showToast(`⚠ ${result.error}`);
       } else {
         // ROI anchor moment (spec Layer 2): closing a gap eliminates its annual
         // exposure — show the dollar figure, "what fixing it saves."
@@ -160,6 +225,19 @@ export default function ActionPlanClient({ data }: { data: ActionPlanData }) {
   return (
     <>
       {toast && <div className={styles.toast}>{toast}</div>}
+      {resolveTask && (
+        <ResolveModal
+          task={resolveTask}
+          evidenceFiles={data.evidenceFiles}
+          onClose={() => setResolveTask(null)}
+          onConfirm={async (evidenceId, note) => {
+            const t = resolveTask;
+            setResolveTask(null);
+            applyStatus(t.id, t.status, "resolved", { evidenceId, note });
+            return null;
+          }}
+        />
+      )}
       {ownerTask && (
         <OwnerModal
           task={ownerTask}
@@ -277,6 +355,14 @@ export default function ActionPlanClient({ data }: { data: ActionPlanData }) {
                 {task.description && (
                   <p className={styles.textSm} style={{ color: "rgba(221,215,234,0.6)", margin: "0.3rem 0 0.6rem 2rem" }}>
                     {task.description}
+                  </p>
+                )}
+                {task.status === "resolved" && (
+                  <p className={styles.textXs} style={{ margin: "0 0 0.6rem 2rem", color: task.resolution ? "#4ade80" : "#f59e0b" }}>
+                    {task.resolution
+                      ? <>✓ {task.resolution.evidenceName ? <>Evidence: {task.resolution.evidenceName}</> : "Resolved with a note"}
+                          {task.resolution.note && <span style={{ color: "rgba(221,215,234,0.55)" }}> — {task.resolution.note}</span>}</>
+                      : "⚠ Resolved before evidence was required — no evidence attached"}
                   </p>
                 )}
                 <div className={`${styles.flex} ${styles.justifyBetween} ${styles.itemsCenter}`} style={{ marginLeft: "2rem" }}>

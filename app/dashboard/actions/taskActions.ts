@@ -4,7 +4,7 @@ import nodemailer from "nodemailer";
 import { resolveOrgWriter } from "../../../utils/orgContext";
 import { createAdminClient } from "../../../utils/supabase/admin";
 import { createClient } from "../../../utils/supabase/server";
-import { emailOrNull, errorMessage, escapeHtml, str, uuid } from "../../../utils/validate";
+import { emailOrNull, errorMessage, escapeHtml, str, strOrNull, uuid } from "../../../utils/validate";
 
 // Free webmail domains: sharing one of these with the org does NOT make an address
 // "inside the organization".
@@ -114,9 +114,23 @@ export async function escalateToOwner(taskId: string): Promise<{ error?: string 
 export async function updateTaskStatus(
   taskId: string,
   status: "open" | "in_progress" | "resolved",
+  resolution?: { evidenceId?: string | null; note?: string | null },
 ): Promise<{ error?: string }> {
   if (!["open", "in_progress", "resolved"].includes(status as string)) return { error: "Invalid status" };
-  try { uuid(taskId, "Task"); } catch (e) { return { error: errorMessage(e) }; }
+  // Resolving needs proof: an evidence file from the org's library, or a written
+  // note (≥ 20 chars). The database enforces the same rule.
+  let evidenceId: string | null = null;
+  let note: string | null = null;
+  try {
+    uuid(taskId, "Task");
+    if (status === "resolved") {
+      evidenceId = resolution?.evidenceId ? uuid(resolution.evidenceId, "Evidence file") : null;
+      note = strOrNull(resolution?.note ?? null, "Resolution note", 2000);
+      if (!evidenceId && (note?.trim().length ?? 0) < 20) {
+        return { error: "Attach an evidence file or write at least 20 characters on how this was resolved" };
+      }
+    }
+  } catch (e) { return { error: errorMessage(e) }; }
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: "Not authenticated" };
@@ -138,9 +152,17 @@ export async function updateTaskStatus(
 
   if (!task) return { error: "Task not found" };
 
+  if (evidenceId) {
+    const { data: ev } = await admin.from("evidence_files").select("id")
+      .eq("id", evidenceId).eq("user_id", ownerId).maybeSingle();
+    if (!ev) return { error: "Evidence file not found" };
+  }
+
   const { error } = await admin
     .from("remediation_roadmap")
-    .update({ status })
+    .update(status === "resolved"
+      ? { status, resolution_evidence_id: evidenceId, resolution_note: note, resolved_by: user.id, resolved_at: new Date().toISOString() }
+      : { status, resolution_evidence_id: null, resolution_note: null, resolved_by: null, resolved_at: null })
     .eq("id", taskId)
     .eq("user_id", ownerId);
 
