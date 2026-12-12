@@ -1,6 +1,7 @@
 "use server";
 
 import { createAdminClient } from "../../utils/supabase/admin";
+import { scanTargetOrNull } from "../../utils/validate";
 
 interface OrgMetadata {
   org_name?: string;
@@ -33,6 +34,11 @@ export async function completeOrgRegistration(userId: string): Promise<{ error?:
   // an invited team member confirming via their own magic link) — nothing to do.
   if (!meta.org_name) return {};
 
+  // Only keep a scan target that is a valid public IPv4 address/range; anything else
+  // (private ranges, hostnames, junk) is dropped rather than queued for scanning.
+  let orgIp: string | null = null;
+  try { orgIp = scanTargetOrNull(meta.org_ip); } catch { orgIp = null; }
+
   const { error: insertError } = await admin.from("organizations").insert({
     user_id: userId,
     org_name: meta.org_name,
@@ -41,7 +47,7 @@ export async function completeOrgRegistration(userId: string): Promise<{ error?:
     industry: meta.industry,
     org_country: meta.org_country,
     dba_name: meta.dba_name || null,
-    org_ip: meta.org_ip || null,
+    org_ip: orgIp,
     org_uid: Date.now(),
   });
 

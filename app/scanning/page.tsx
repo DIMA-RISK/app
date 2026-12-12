@@ -5,6 +5,9 @@ import { useRouter } from "next/navigation";
 import { checkScanStatus, rescoreWithScan } from "../onboarding/actions";
 import styles from "./scanning.module.css";
 
+// Scans normally finish within a few minutes; past this, stop blocking the user.
+const SCAN_TIMEOUT_MS = 20 * 60 * 1000;
+
 const SCAN_PHASES = [
   "Connecting to your network...",
   "Enumerating open ports and services...",
@@ -23,6 +26,8 @@ export default function ScanningPage() {
   const [phase, setPhase] = useState(SCAN_PHASES[0]);
   const [progress, setProgress] = useState(0);
   const [done, setDone] = useState(false);
+  // Shown instead of the progress UI when the scan failed or is taking too long.
+  const [problem, setProblem] = useState<{ title: string; body: string } | null>(null);
   const progressRef = useRef(0);
   const phaseIndexRef = useRef(0);
 
@@ -40,13 +45,40 @@ export default function ScanningPage() {
       setProgress(progressRef.current);
     }, 500);
 
-    // Poll for scan completion every 6 seconds
+    const startedAt = Date.now();
+    const stopAll = () => {
+      clearInterval(phaseInterval);
+      clearInterval(progressInterval);
+      clearInterval(pollInterval);
+    };
+
+    // Poll for scan completion every 6 seconds. A failed job or a scan that runs past
+    // the time limit shows a message instead of spinning forever.
     const pollInterval = setInterval(async () => {
-      const { done: scanDone } = await checkScanStatus();
-      if (scanDone) {
-        clearInterval(phaseInterval);
-        clearInterval(progressInterval);
-        clearInterval(pollInterval);
+      let status: Awaited<ReturnType<typeof checkScanStatus>>;
+      try {
+        status = await checkScanStatus();
+      } catch {
+        return; // transient network error — keep polling
+      }
+      if (status.failed) {
+        stopAll();
+        setProblem({
+          title: "We couldn't complete the network scan",
+          body: `${status.message ?? "The scan failed."} Your questionnaire results are saved and your dashboard is ready.`,
+        });
+        return;
+      }
+      if (!status.done && Date.now() - startedAt > SCAN_TIMEOUT_MS) {
+        stopAll();
+        setProblem({
+          title: "The scan is taking longer than expected",
+          body: "It will keep running in the background and your dashboard will update when it finishes. Your questionnaire results are already saved.",
+        });
+        return;
+      }
+      if (status.done) {
+        stopAll();
 
         setPhase("Analysis complete — generating your risk profile...");
         setProgress(100);
@@ -57,12 +89,27 @@ export default function ScanningPage() {
       }
     }, 6000);
 
-    return () => {
-      clearInterval(phaseInterval);
-      clearInterval(progressInterval);
-      clearInterval(pollInterval);
-    };
+    return stopAll;
   }, [router]);
+
+  if (problem) {
+    return (
+      <main className={styles.page}>
+        <div className={styles.card}>
+          <img src="/img/logo.svg" alt="DIMA Risk" className={styles.logo} />
+          <h1 className={styles.title}>{problem.title}</h1>
+          <p className={styles.subtitle}>{problem.body}</p>
+          <button
+            type="button"
+            onClick={() => router.push("/dashboard")}
+            style={{ marginTop: "1.5rem", padding: "0.75rem 1.75rem", borderRadius: 8, border: "none", background: "#754cbe", color: "#fff", fontWeight: 600, cursor: "pointer" }}
+          >
+            Continue to dashboard
+          </button>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className={styles.page}>

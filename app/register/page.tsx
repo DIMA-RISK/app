@@ -4,6 +4,7 @@ import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { COUNTRY_LIST, type CountryOption } from "../../utils/countries";
 import { createClient } from "../../utils/supabase/client";
+import { scanTargetOrNull, ValidationError } from "../../utils/validate";
 import { completeOrgRegistration, redeemBetaCode, releaseBetaCode, emailAlreadyConfirmed } from "./actions";
 import styles from "./register.module.css";
 
@@ -69,6 +70,14 @@ function RegisterForm() {
       return;
     }
 
+    let orgIp: string | null = null;
+    try {
+      orgIp = scanTargetOrNull(data.get("orgIp"));
+    } catch (e) {
+      setError(e instanceof ValidationError ? e.message : "Invalid network IP address.");
+      return;
+    }
+
     setLoading(true);
 
     const email = data.get("organizationEmail") as string;
@@ -97,7 +106,7 @@ function RegisterForm() {
           industry: data.get("industry") as string,
           org_country: selectedCountry.value,
           dba_name: data.get("adminName") as string,
-          org_ip: data.get("orgIp") as string,
+          org_ip: orgIp ?? "",
         },
       },
     });

@@ -1797,11 +1797,25 @@ export async function getEvidenceData(): Promise<EvidenceData | null> {
   return { files, missingControls };
 }
 
+const EVIDENCE_BUCKET = "evidence";
+const EVIDENCE_MIME: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".csv": "text/csv",
+  ".txt": "text/plain",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+};
+
 export async function uploadEvidenceFile(formData: FormData): Promise<{ error?: string }> {
   const ctx = await getOrgContext();
   if (!ctx) return { error: "Not authenticated" };
   if (ctx.role !== "admin") return { error: "Viewers cannot upload evidence files" };
-  const { currentUserId, userId } = ctx;
+  const { userId } = ctx;
 
   const file = formData.get("file") as File | null;
   if (!file || file.size === 0) return { error: "No file provided" };
@@ -1811,34 +1825,21 @@ export async function uploadEvidenceFile(formData: FormData): Promise<{ error?: 
   const ext = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
   if (!ALLOWED_EXT.has(ext)) return { error: `File type "${ext}" is not allowed. Accepted: PDF, DOCX, XLSX, CSV, PNG, JPG, TXT` };
 
-  const category = (formData.get("category") as string | null)?.trim() ?? "General";
-  const controlRef = (formData.get("controlRef") as string | null)?.trim() || null;
-  const notes = (formData.get("notes") as string | null)?.trim() || null;
+  const category = ((formData.get("category") as string | null)?.trim() || "General").slice(0, 80);
+  const controlRef = (formData.get("controlRef") as string | null)?.trim().slice(0, 80) || null;
+  const notes = (formData.get("notes") as string | null)?.trim().slice(0, 2000) || null;
 
-  const base = process.env.EWNAF_HOST;
-  const token = process.env.EWNAF_UPLOAD_TOKEN;
-  if (!base || !token) return { error: "Storage not configured" };
+  // Content type comes from the (allow-listed) extension, never from the browser.
+  const contentType = EVIDENCE_MIME[ext];
+  const originalName = file.name.replace(/[\\/\x00-\x1f]/g, "_").slice(0, 200);
+  // Stored under the ORG OWNER's id so every member of the org resolves the same files.
+  const storagePath = `${userId}/${crypto.randomUUID()}${ext}`;
 
-  const goForm = new FormData();
-  goForm.append("file", file);
-  goForm.append("user_id", currentUserId);
+  const storage = createAdminClient().storage.from(EVIDENCE_BUCKET);
+  const { error: uploadError } = await storage.upload(storagePath, file, { contentType, upsert: false });
+  if (uploadError) return { error: `Upload failed: ${uploadError.message}` };
 
-  let uploadRes: Response;
-  try {
-    uploadRes = await fetch(`${base}/evidence/upload`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-      body: goForm,
-    });
-  } catch {
-    return { error: "Could not reach storage server" };
-  }
-
-  if (!uploadRes.ok) return { error: `Upload failed: ${uploadRes.statusText}` };
-
-  const result = await uploadRes.json() as {
-    storage_path: string; file_size: number; original_name: string; content_type: string;
-  };
+  const result = { storage_path: storagePath, file_size: file.size, original_name: originalName, content_type: contentType };
 
   const admin = createAdminClient();
   const { data: session } = await admin.from("assessment_sessions")
@@ -1858,7 +1859,10 @@ export async function uploadEvidenceFile(formData: FormData): Promise<{ error?: 
     status: "active",
   });
 
-  if (error) return { error: error.message };
+  if (error) {
+    await createAdminClient().storage.from(EVIDENCE_BUCKET).remove([storagePath]);
+    return { error: error.message };
+  }
   return {};
 }
 
@@ -1971,14 +1975,10 @@ export async function deleteEvidenceFile(id: string): Promise<{ error?: string }
 
   if (!file) return { error: "File not found" };
 
-  const base = process.env.EWNAF_HOST;
-  const token = process.env.EWNAF_UPLOAD_TOKEN;
-  if (base && token) {
-    await fetch(
-      `${base}/evidence/delete?path=${encodeURIComponent(file.storage_path)}`,
-      { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
-    ).catch(() => { /* best-effort — still delete DB row */ });
-  }
+  // Remove the stored object first; if that fails, keep the row so the file isn't
+  // silently orphaned in storage.
+  const { error: removeError } = await admin.storage.from(EVIDENCE_BUCKET).remove([file.storage_path]);
+  if (removeError) return { error: `Could not delete the stored file: ${removeError.message}` };
 
   const { error } = await admin.from("evidence_files").delete().eq("id", id).eq("user_id", userId);
   if (error) return { error: error.message };

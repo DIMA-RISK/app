@@ -3,6 +3,7 @@
 import { createAdminClient } from "../../utils/supabase/admin";
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
+import { bool, errorMessage, num, oneOf, scanTargetOrNull } from "../../utils/validate";
 
 interface AnswerEntry {
   session_id: string;
@@ -45,67 +46,86 @@ export async function saveOnboardingAnswers(entries: AnswerEntry[], orgProfile: 
 
   const admin = createAdminClient();
 
+  // Validate everything the client sent. Server actions are public endpoints, so the
+  // session/framework ids are NOT taken from the client: answers always go to the
+  // caller's own latest session (previously a crafted request could write answers
+  // into any session id).
+  let profile: Record<string, number | boolean | string>;
+  let answers: { question_id: number; response: "yes" | "no" | "partial" | "na" }[];
+  try {
+    const p = (orgProfile ?? {}) as unknown as Record<string, unknown>;
+    profile = {
+      patient_records_count: num(p.patient_records_count, "Records", { min: 0, max: 1e10, int: true }),
+      data_storage_gb: num(p.data_storage_gb, "Data storage", { min: 0, max: 1e9 }),
+      has_health_data: bool(p.has_health_data, "Health data"),
+      has_financial_data: bool(p.has_financial_data, "Financial data"),
+      has_pii_data: bool(p.has_pii_data, "Personal data"),
+      data_sensitivity_level: num(p.data_sensitivity_level, "Data sensitivity", { min: 1, max: 5, int: true }),
+      vendor_count: num(p.vendor_count, "Vendors", { min: 0, max: 100000, int: true }),
+      max_vendor_access_level: num(p.max_vendor_access_level, "Vendor access level", { min: 1, max: 4, int: true }),
+      vendor_data_share_pct: num(p.vendor_data_share_pct, "Vendor data share", { min: 0, max: 100 }),
+      business_size: oneOf(p.business_size, "Business size", ["micro", "small", "medium", "large", "enterprise"] as const),
+      annual_revenue: num(p.annual_revenue, "Annual revenue", { min: 0, max: 1e13 }),
+      employee_count: num(p.employee_count, "Employees", { min: 0, max: 10000000, int: true }),
+      processes_eu_data: bool(p.processes_eu_data, "EU data"),
+    };
+    if (!Array.isArray(entries) || entries.length > 2000) throw new Error("Too many answers");
+    answers = entries.map((e, i) => ({
+      question_id: num(e?.question_id, `Answer ${i + 1}`, { min: 1, int: true }),
+      response: oneOf(e?.response, `Answer ${i + 1}`, ["yes", "no", "partial", "na"] as const),
+    }));
+  } catch (e) {
+    return { error: errorMessage(e) };
+  }
+
+  const { data: session } = await admin
+    .from("assessment_sessions")
+    .select("id, framework_id")
+    .eq("user_id", user.id)
+    .order("started_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
   // 1. Save org profile data
   const { error: orgError } = await admin
     .from("organizations")
-    .update({
-      patient_records_count: orgProfile.patient_records_count,
-      data_storage_gb: orgProfile.data_storage_gb,
-      has_health_data: orgProfile.has_health_data,
-      has_financial_data: orgProfile.has_financial_data,
-      has_pii_data: orgProfile.has_pii_data,
-      data_sensitivity_level: orgProfile.data_sensitivity_level,
-      vendor_count: orgProfile.vendor_count,
-      max_vendor_access_level: orgProfile.max_vendor_access_level,
-      vendor_data_share_pct: orgProfile.vendor_data_share_pct,
-      business_size: orgProfile.business_size,
-      annual_revenue: orgProfile.annual_revenue,
-      employee_count: orgProfile.employee_count,
-      processes_eu_data: orgProfile.processes_eu_data,
-    })
+    .update(profile)
     .eq("user_id", user.id);
 
   if (orgError) return { error: orgError.message };
 
-  // 2. Save questionnaire answers
-  if (entries.length > 0) {
-    const rows = entries.map((e) => ({
-      session_id: e.session_id,
-      question_id: e.question_id,
-      framework_id: e.framework_id,
-      response: e.response,
-    }));
+  // 2. Save questionnaire answers — only for questions that belong to this session.
+  if (answers.length > 0) {
+    if (!session) return { error: "No assessment session found for your organization" };
+    const { data: validQs } = await admin
+      .from("v_session_questions")
+      .select("question_id")
+      .eq("session_id", session.id);
+    const allowed = new Set((validQs ?? []).map((q) => q.question_id as number));
+    const rows = answers
+      .filter((a) => allowed.has(a.question_id))
+      .map((a) => ({
+        session_id: session.id,
+        question_id: a.question_id,
+        framework_id: session.framework_id,
+        response: a.response,
+      }));
 
-    const { error: insertError } = await admin
-      .from("questionnaire_responses")
-      .upsert(rows, { onConflict: "session_id,question_id,framework_id" });
+    if (rows.length > 0) {
+      const { error: insertError } = await admin
+        .from("questionnaire_responses")
+        .upsert(rows, { onConflict: "session_id,question_id,framework_id" });
 
-    if (insertError) return { error: insertError.message };
+      if (insertError) return { error: insertError.message };
+    }
   }
 
-  // 3. Run scoring functions using the session_id
-  if (entries.length > 0) {
-    const sessionId = entries[0].session_id;
-    const frameworkId = entries[0].framework_id;
-
-    await admin.rpc("calculate_risk_score", { p_session_id: sessionId });
-    await admin.rpc("calculate_financial_impact", { p_session_id: sessionId });
-
-    // 3b. Generate remediation roadmap from failed / partial responses
-    await regenerateRoadmap(admin, user.id, sessionId, frameworkId);
-  } else {
-    // No questionnaire — still try to find session and score with org data only
-    const { data: session } = await admin
-      .from("assessment_sessions")
-      .select("id")
-      .eq("user_id", user.id)
-      .order("started_at", { ascending: false })
-      .limit(1)
-      .single();
-
-    if (session) {
-      await admin.rpc("calculate_risk_score", { p_session_id: session.id });
-      await admin.rpc("calculate_financial_impact", { p_session_id: session.id });
+  // 3. Score + (re)build the roadmap
+  if (session) {
+    await admin.rpc("calculate_risk_score", { p_session_id: session.id });
+    await admin.rpc("calculate_financial_impact", { p_session_id: session.id });
+    if (answers.length > 0) {
+      await regenerateRoadmap(admin, user.id, session.id, session.framework_id);
     }
   }
 
@@ -150,8 +170,17 @@ export async function queueScanJob() {
 
   if (!org?.org_ip) return { error: null }; // no IP configured — skip scan silently
 
+  // Only public IPv4 addresses / small public ranges may be sent to the cloud scanner.
+  let target: string | null;
+  try {
+    target = scanTargetOrNull(org.org_ip);
+  } catch (e) {
+    return { error: errorMessage(e) };
+  }
+  if (!target) return { error: null };
+
   // Auto-derive org_uid from Supabase org id if it was never set
-  let orgUid = org.org_uid ?? org.id;
+  const orgUid = org.org_uid ?? org.id;
   if (!org.org_uid) {
     await admin.from("organizations").update({ org_uid: orgUid }).eq("user_id", user.id);
   }
@@ -170,16 +199,23 @@ export async function queueScanJob() {
   const { error } = await admin.from("software_queue").insert({
     job_id: Date.now(),
     org_uid: orgUid,
-    org_ip: org.org_ip,
+    org_ip: target,
     status: "queued",
   });
 
   return { error: error?.message ?? null };
 }
 
-export async function checkScanStatus(): Promise<{ done: boolean; error: string | null }> {
+export type ScanStatus = {
+  done: boolean;
+  failed: boolean;
+  message: string | null;
+  error: string | null;
+};
+
+export async function checkScanStatus(): Promise<ScanStatus> {
   const user = await getAuthedUser();
-  if (!user) return { done: false, error: "Not authenticated" };
+  if (!user) return { done: false, failed: false, message: null, error: "Not authenticated" };
 
   const admin = createAdminClient();
 
@@ -190,21 +226,44 @@ export async function checkScanStatus(): Promise<{ done: boolean; error: string 
     .single();
 
   // No IP means scan was never submitted — let the user proceed
-  if (!org?.org_ip) return { done: true, error: null };
+  if (!org?.org_ip) return { done: true, failed: false, message: null, error: null };
 
   // Use the derived org_uid (same fallback as queueScanJob)
   const orgUid = org.org_uid ?? org.id;
 
-  const { data: result } = await admin
-    .from("fact_software_results")
-    .select("job_id, results")
-    .eq("org_uid", orgUid)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  const [{ data: job }, { data: result }] = await Promise.all([
+    admin
+      .from("software_queue")
+      .select("status, last_error, created_at")
+      .eq("org_uid", orgUid)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    admin
+      .from("fact_software_results")
+      .select("results, created_at")
+      .eq("org_uid", orgUid)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+  ]);
 
-  // Only consider the scan done when results are actually populated
-  return { done: !!(result && result.results), error: null };
+  // The latest job failed (worker error, or target rejected by the scanner's guard).
+  if (job?.status === "failed") {
+    const reason = String(job.last_error ?? "");
+    // Target-guard reasons are written for the customer; anything else may contain
+    // internal details, so show a generic message.
+    const friendly = /^(target|rejected)/i.test(reason)
+      ? reason.slice(0, 200)
+      : "The scanner could not complete the scan of your network.";
+    return { done: false, failed: true, message: friendly, error: null };
+  }
+
+  // Only consider the scan done when results are actually populated (and, if we can
+  // tell, belong to the latest job rather than an older scan).
+  const fresh = !!(result && result.results) &&
+    (!job?.created_at || !result.created_at || new Date(result.created_at) >= new Date(job.created_at));
+  return { done: fresh, failed: false, message: null, error: null };
 }
 
 export async function rescoreWithScan() {

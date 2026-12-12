@@ -3,6 +3,33 @@
 import nodemailer from "nodemailer";
 import { createAdminClient } from "../../../utils/supabase/admin";
 import { createClient } from "../../../utils/supabase/server";
+import { emailOrNull, errorMessage, escapeHtml, str, uuid } from "../../../utils/validate";
+
+// Free webmail domains: sharing one of these with the org does NOT make an address
+// "inside the organization".
+const FREEMAIL = new Set([
+  "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com",
+  "yahoo.ca", "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "mail.com",
+  "yandex.com", "zoho.com", "videotron.ca", "sympatico.ca", "shaw.ca", "rogers.com", "bell.net",
+]);
+const domainOf = (email: string) => email.split("@")[1]?.toLowerCase() ?? "";
+
+// Escalation emails go out from DIMA's own mail server, so they may only be sent to
+// people who belong to the organization: the owner, invited members, or an address
+// on the org's own (non-webmail) email domain. Anything else would let any signed-up
+// user send DIMA-branded mail to arbitrary addresses.
+async function isOrgRecipient(admin: ReturnType<typeof createAdminClient>, ownerId: string, to: string): Promise<boolean> {
+  const { data: org } = await admin.from("organizations").select("id, email").eq("user_id", ownerId).maybeSingle();
+  if (!org) return false;
+  const { data: owner } = await admin.auth.admin.getUserById(ownerId);
+  const ownerEmails = [org.email, owner?.user?.email].filter(Boolean).map((e) => String(e).toLowerCase());
+  if (ownerEmails.includes(to)) return true;
+  const { data: invite } = await admin.from("org_invitations").select("id")
+    .eq("org_id", org.id).eq("invited_email", to).in("status", ["pending", "accepted"]).limit(1).maybeSingle();
+  if (invite) return true;
+  const toDomain = domainOf(to);
+  return !FREEMAIL.has(toDomain) && ownerEmails.some((e) => domainOf(e) === toDomain);
+}
 
 // Resolve the acting user → the org owner's user_id + their role. Org owners are
 // admins; invited members carry their invitation role.
@@ -24,10 +51,19 @@ export async function updateTaskOwner(taskId: string, name: string, email: strin
   const r = await resolveOrgAdmin();
   if ("error" in r) return r;
   if (r.role !== "admin") return { error: "Viewers cannot assign owners" };
+  let ownerName: string, ownerEmail: string | null;
+  try {
+    uuid(taskId, "Task");
+    ownerName = str(name, "Owner name", { max: 120 });
+    ownerEmail = emailOrNull(email, "Owner email");
+  } catch (e) { return { error: errorMessage(e) }; }
 
   const admin = createAdminClient();
+  if (ownerEmail && !(await isOrgRecipient(admin, r.ownerId, ownerEmail))) {
+    return { error: "The owner email must be someone in your organization (your domain, or an invited team member)." };
+  }
   const { error } = await admin.from("remediation_roadmap")
-    .update({ assigned_to: name.trim() || null, asset_owner_email: email.trim() || null, updated_at: new Date().toISOString() })
+    .update({ assigned_to: ownerName || null, asset_owner_email: ownerEmail, updated_at: new Date().toISOString() })
     .eq("id", taskId).eq("user_id", r.ownerId);
   if (error) return { error: error.message };
   return {};
@@ -40,6 +76,7 @@ export async function escalateToOwner(taskId: string): Promise<{ error?: string 
   if ("error" in r) return r;
   if (r.role !== "admin") return { error: "Viewers cannot escalate tasks" };
   if (!process.env.SMTP_HOST || !process.env.SMTP_USER) return { error: "Email is not configured (SMTP_HOST/SMTP_USER missing)." };
+  try { uuid(taskId, "Task"); } catch (e) { return { error: errorMessage(e) }; }
 
   const admin = createAdminClient();
   const { data: task } = await admin.from("remediation_roadmap")
@@ -48,6 +85,10 @@ export async function escalateToOwner(taskId: string): Promise<{ error?: string 
   if (!task) return { error: "Task not found" };
   const to = (task as { asset_owner_email?: string | null }).asset_owner_email;
   if (!to) return { error: "No owner email set for this task — add one first." };
+  // Re-check at send time (rows saved before this rule existed aren't trusted).
+  if (!(await isOrgRecipient(admin, r.ownerId, to.toLowerCase()))) {
+    return { error: "Escalations can only be sent to people in your organization. Update the owner email first." };
+  }
 
   const { data: org } = await admin.from("organizations").select("org_name").eq("user_id", r.ownerId).maybeSingle();
   const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
@@ -62,16 +103,16 @@ export async function escalateToOwner(taskId: string): Promise<{ error?: string 
     await transporter.sendMail({
       from: `"DIMA Risk" <${process.env.SMTP_USER}>`,
       to,
-      subject: `Action required: ${task.title} (${String(task.priority ?? "").toUpperCase()} priority)`,
+      subject: `Action required: ${String(task.title ?? "").replace(/[\r\n]+/g, " ").slice(0, 150)} (${String(task.priority ?? "").toUpperCase()} priority)`,
       html: `<div style="font-family:Arial,sans-serif;color:#1a1526;max-width:560px">
         <h2 style="color:#754cbe">Remediation task escalated to you</h2>
-        <p>${org?.org_name ?? "Your organization"} has flagged the following compliance remediation task as your responsibility:</p>
+        <p>${escapeHtml(org?.org_name ?? "Your organization")} has flagged the following compliance remediation task as your responsibility:</p>
         <div style="border-left:3px solid #754cbe;padding:0.5rem 1rem;background:#f6f3fc">
-          <p style="font-weight:600;margin:0 0 4px">${task.title}</p>
-          ${task.description ? `<p style="margin:0 0 4px;color:#555">${task.description}</p>` : ""}
-          <p style="margin:0;color:#777;font-size:13px">Priority: ${task.priority ?? "—"}${task.due_date ? ` · Due: ${task.due_date}` : ""}</p>
+          <p style="font-weight:600;margin:0 0 4px">${escapeHtml(task.title)}</p>
+          ${task.description ? `<p style="margin:0 0 4px;color:#555">${escapeHtml(task.description)}</p>` : ""}
+          <p style="margin:0;color:#777;font-size:13px">Priority: ${escapeHtml(task.priority ?? "—")}${task.due_date ? ` · Due: ${escapeHtml(task.due_date)}` : ""}</p>
         </div>
-        <p><a href="${appUrl}/dashboard/actions" style="color:#754cbe">Open the action plan →</a></p>
+        <p><a href="${escapeHtml(appUrl)}/dashboard/actions" style="color:#754cbe">Open the action plan →</a></p>
       </div>`,
     });
   } catch (e) {
@@ -86,6 +127,8 @@ export async function updateTaskStatus(
   taskId: string,
   status: "open" | "in_progress" | "resolved",
 ): Promise<{ error?: string }> {
+  if (!["open", "in_progress", "resolved"].includes(status as string)) return { error: "Invalid status" };
+  try { uuid(taskId, "Task"); } catch (e) { return { error: errorMessage(e) }; }
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return { error: "Not authenticated" };

@@ -9,9 +9,7 @@ Gitignored (secrets). Template: **`.env.local.example`**. Supabase values: Supab
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | public | Anon/publishable key (browser, RLS-protected) |
 | `SUPABASE_SERVICE_ROLE_KEY` | 🔒 | Service-role key — admin client, bypasses RLS. Required for nearly all reads. |
 | `NEXT_PUBLIC_APP_URL` | — | Base URL (localhost in dev; the Vercel URL in prod) |
-| `EWNAF_HOST` | — | EWNAF scanner host |
-| `EWNAF_UPLOAD_TOKEN` | 🔒 | Shared secret with the Go worker's `UPLOAD_TOKEN` |
-| `BETA_INVITE_SECRET` | 🔒 | Guards `/api/beta-invite` (pg_net sends it as `x-beta-invite-secret`) |
+| `BETA_INVITE_SECRET` | 🔒 | Guards `/api/beta-invite`. `invite_beta_user()` reads the same value from the Supabase Vault secret `beta_invite_secret` and sends it as `x-beta-invite-secret`; rotate both together. |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` | pw 🔒 | nodemailer transport (invites + asset-owner escalation). Port 465 = TLS. |
 
 ## 2. Local setup / new laptop
@@ -78,3 +76,8 @@ It carries an independent **oracle** of the formulas + named invariant checks (f
 - **Two scoring implementations** (`ale.ts` live, SQL persisted) — change both together; the harness guards them.
 - **Maturity appears twice** in Priority Score by design (Maturity Weight + effort reduction) — not a bug.
 - **Windows shell** — `curl` needs `--ssl-no-revoke`; the Next build worker can crash transiently (retry / clear `.next`).
+
+## Security notes (2026-12-12)
+- Database functions are callable by `service_role` only (`db/2026-12-12_week1_security.sql`). New functions in `public` no longer get EXECUTE for `anon`/`authenticated` by default.
+- Evidence files are stored in the private Supabase Storage bucket `evidence` (path `<org owner id>/<uuid><ext>`), written and read only by the server. `EWNAF_HOST` / `EWNAF_UPLOAD_TOKEN` are retired.
+- Server actions validate their input with `utils/validate.ts` and copy fields explicitly; never spread client objects into a database write.
