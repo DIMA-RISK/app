@@ -7,6 +7,7 @@ Complete technical documentation for the DIMA Risk compliance & risk-quantificat
 | **[DATA_MODEL.md](./DATA_MODEL.md)** | Every database table, and all 26 SQL `ADDENDUM` migrations (what each did and why) |
 | **[RISK_AND_ROI.md](./RISK_AND_ROI.md)** | The full quantification methodology — risk score, compliance gap, ALE, gap exposure, priority score, ROI classification, fines, financial impact. Every formula. |
 | **[FEATURES.md](./FEATURES.md)** | Every route/page, what it shows, and its data source |
+| **[USER_ACTIVITY_MONITORING.md](./USER_ACTIVITY_MONITORING.md)** | Sign-in monitoring, account lockout, active sessions, the Activity Log, retention and privacy |
 | **[OPERATIONS.md](./OPERATIONS.md)** | Env vars, running migrations, auth flows, the EWNAF scanner, the test harness, deployment, new-laptop setup, known decisions & pending items |
 
 See also **[../UI_DESIGN_SPEC.md](../UI_DESIGN_SPEC.md)** for the visual design system.
