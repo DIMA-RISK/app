@@ -2221,6 +2221,69 @@ export async function getAuditLogData(): Promise<{ entries: AuditEntry[]; limite
   return { entries, limited: log.length === LIMIT };
 }
 
+// ─── Sign-in activity ─────────────────────────────────────────────────────────
+
+export interface SignInEntry {
+  id: number;
+  at: string;
+  email: string;
+  event: string;          // plain-language label
+  tone: "ok" | "warn" | "bad" | "muted";
+  where: string | null;   // "Montreal, QC, CA · 1.2.3.4"
+  device: string | null;
+  flags: string[];        // "New device", "New country"
+}
+
+const SIGNIN_LABEL: Record<string, [string, SignInEntry["tone"]]> = {
+  login: ["Signed in", "ok"],
+  login_failed: ["Failed sign-in (wrong password)", "warn"],
+  login_blocked: ["Sign-in blocked (account locked)", "bad"],
+  logout: ["Signed out", "muted"],
+  password_changed: ["Changed password", "warn"],
+  email_changed: ["Changed email", "warn"],
+  other_sessions_signed_out: ["Signed out all other sessions", "muted"],
+};
+
+// Sign-ins and account security events for this org's members — owners and admins.
+export async function getSignInActivity(): Promise<{ entries: SignInEntry[]; limited: boolean } | null> {
+  const ctx = await getOrgContext();
+  if (!ctx || ctx.role !== "admin") return null;
+  const db = await createClient();
+  const LIMIT = 200;
+
+  const { data: members } = await db.from("org_members").select("user_id").eq("org_id", ctx.orgId);
+  const ids = [...new Set((members ?? []).map((m) => m.user_id as string))];
+  if (ids.length === 0) return { entries: [], limited: false };
+
+  const { data: rows } = await db
+    .from("auth_events")
+    .select("id, at, email, event, ip, country, region, city, device, flags")
+    .in("user_id", ids)
+    .order("at", { ascending: false })
+    .limit(LIMIT);
+
+  const entries: SignInEntry[] = (rows ?? []).map((r) => {
+    const [label, tone] = SIGNIN_LABEL[r.event as string] ?? [String(r.event).replace(/_/g, " "), "muted" as const];
+    const flags = ((r.flags ?? []) as string[]);
+    const place = [r.city, r.region, r.country].filter(Boolean).join(", ");
+    const where = [place, r.ip].filter(Boolean).join(" · ") || null;
+    const shown = flags.flatMap((f) =>
+      f === "new_device" ? ["New device"] : f === "new_country" ? ["New country"] :
+      f.startsWith("from:") ? [`Previously ${f.slice(5)}`] : []);
+    return {
+      id: Number(r.id),
+      at: r.at as string,
+      email: (r.email as string | null) ?? "Unknown",
+      event: label,
+      tone: shown.some((f) => f.startsWith("New")) ? "warn" : tone,
+      where,
+      device: (r.device as string | null) ?? null,
+      flags: shown,
+    };
+  });
+  return { entries, limited: (rows ?? []).length === LIMIT };
+}
+
 // ─── Scan authorization ───────────────────────────────────────────────────────
 
 export interface ScanAuthInfo {

@@ -4,7 +4,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Search, Bell, Building2, Settings, LogOut, User, AlertTriangle, AlertCircle, Info } from "lucide-react";
-import { createClient } from "../../../utils/supabase/client";
+import { signOutAction } from "../../auth/actions";
 import type { TopNavData } from "../queries";
 import styles from "../dashboard.module.css";
 
@@ -79,9 +79,9 @@ export default function TopNav({ topNavData }: { topNavData: TopNavData }) {
   }, []);
 
   async function handleLogout() {
-    const supabase = createClient();
-    await supabase.auth.signOut();
+    try { await signOutAction(); } catch { /* still leave the dashboard */ }
     router.push("/login");
+    router.refresh();
   }
 
   const band = topNavData.riskBand ?? "medium";

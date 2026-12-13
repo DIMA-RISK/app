@@ -7,7 +7,7 @@ import {
   ListChecks, HardDrive, FolderOpen, TrendingUp, Bell,
   FileText, Settings, Users, History, ChevronLeft, ChevronRight, LogOut, Globe, Award, BarChart3,
 } from "lucide-react";
-import { createClient } from "../../../utils/supabase/client";
+import { signOutAction } from "../../auth/actions";
 import styles from "../dashboard.module.css";
 
 const NAV = [
@@ -70,9 +70,9 @@ export default function Sidebar({ collapsed, onToggle, alertCount }: Props) {
   }
 
   async function handleLogout() {
-    const supabase = createClient();
-    await supabase.auth.signOut();
+    try { await signOutAction(); } catch { /* still leave the dashboard */ }
     router.push("/login");
+    router.refresh();
   }
 
   return (

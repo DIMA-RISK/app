@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "../../utils/supabase/client";
+import { signIn } from "./actions";
 import styles from "./login.module.css";
 
 export default function LoginPage() {
@@ -17,16 +17,21 @@ export default function LoginPage() {
     setError(null);
     setLoading(true);
 
-    const supabase = createClient();
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    let res: { error?: string };
+    try {
+      res = await signIn(email, password);
+    } catch {
+      res = { error: "Could not reach the server. Check your connection and try again." };
+    }
 
-    if (error) {
-      setError(error.message);
+    if (res.error) {
+      setError(res.error);
       setLoading(false);
       return;
     }
 
     router.push("/welcome");
+    router.refresh();
   }
 
   return (
